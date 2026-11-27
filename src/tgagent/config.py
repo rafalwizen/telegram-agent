@@ -30,6 +30,8 @@ class Config:
         py_timeout_s: int,
         py_mem_mb: int,
         log_level: str,
+        glm_max_tokens: int = 4000,
+        turn_token_budget: int = 60000,
     ) -> None:
         self.telegram_token = telegram_token
         self.allowed_ids = allowed_ids
@@ -45,6 +47,8 @@ class Config:
         self.py_timeout_s = py_timeout_s
         self.py_mem_mb = py_mem_mb
         self.log_level = log_level
+        self.glm_max_tokens = glm_max_tokens
+        self.turn_token_budget = turn_token_budget
 
 
 def _require(name: str) -> str:
@@ -103,5 +107,7 @@ def load_config() -> Config:
         context_token_budget=_int_env("CONTEXT_TOKEN_BUDGET", 32000),
         py_timeout_s=_int_env("PY_TIMEOUT", 60),
         py_mem_mb=_int_env("PY_MEM_MB", 1536),
+        glm_max_tokens=_int_env("GLM_MAX_TOKENS", 4000),
+        turn_token_budget=_int_env("TURN_TOKEN_BUDGET", 60000),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
     )

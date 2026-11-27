@@ -19,6 +19,20 @@ CREATE TABLE IF NOT EXISTS messages(
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id);
+CREATE TABLE IF NOT EXISTS turns(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    digest TEXT NOT NULL,
+    est_tokens INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_turns_chat ON turns(chat_id, id);
+CREATE TABLE IF NOT EXISTS tool_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
 
 
@@ -42,10 +56,53 @@ class History:
             )
             self._conn.commit()
 
+    def _reset_chat(self, chat_id: int) -> None:
+        # Caller holds the lock.
+        self._conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+        self._conn.execute("DELETE FROM turns WHERE chat_id = ?", (chat_id,))
+        self._conn.execute("DELETE FROM tool_events WHERE chat_id = ?", (chat_id,))
+
     def reset(self, chat_id: int) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+            self._reset_chat(chat_id)
             self._conn.commit()
+
+    def append_digest(self, chat_id: int, digest: str) -> None:
+        """Store a compact per-turn work digest (what tools the agent used)."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO turns(chat_id, digest, est_tokens) VALUES (?, ?, ?)",
+                (chat_id, digest, est_tokens(digest)),
+            )
+            self._conn.commit()
+
+    def append_tool_events(self, chat_id: int, payloads: list[str]) -> None:
+        """Store raw tool-event JSON strings for debugging (never fed to the model)."""
+        if not payloads:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "INSERT INTO tool_events(chat_id, payload) VALUES (?, ?)",
+                [(chat_id, payload) for payload in payloads],
+            )
+            self._conn.commit()
+
+    def recent_digests(self, chat_id: int, budget_tokens: int) -> list[str]:
+        """Newest-turns-first digests that fit into ``budget_tokens`` (oldest-first)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT digest, est_tokens FROM turns WHERE chat_id = ? ORDER BY id DESC",
+                (chat_id,),
+            ).fetchall()
+        picked: list[str] = []
+        used = 0
+        for row in rows:  # newest first; always keep at least the newest digest
+            if used + row["est_tokens"] > budget_tokens and picked:
+                break
+            picked.append(row["digest"])
+            used += row["est_tokens"]
+        picked.reverse()
+        return picked
 
     def import_messages(
         self, chat_id: int, messages: list[tuple[str, str]], reset: bool = True
@@ -53,7 +110,7 @@ class History:
         """Insert a batch of (role, content) turns, optionally replacing the chat's history."""
         with self._lock:
             if reset:
-                self._conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+                self._reset_chat(chat_id)
             self._conn.executemany(
                 "INSERT INTO messages(chat_id, role, content, est_tokens) VALUES (?, ?, ?, ?)",
                 [(chat_id, role, content, est_tokens(content)) for role, content in messages],
@@ -72,13 +129,25 @@ class History:
     def build_context(
         self, chat_id: int, system_prompt: str, budget_tokens: int
     ) -> list[dict[str, Any]]:
-        """Return [system] + newest turns that fit into the budget (oldest-first)."""
+        """Return [system] + newest turns that fit into the budget (oldest-first).
+
+        Recent turn digests (the agent's own tool history) are folded into the
+        system message so the model remembers its previous work cheaply.
+        """
         system_cost = est_tokens(system_prompt)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT role, content, est_tokens FROM messages WHERE chat_id = ? ORDER BY id DESC",
                 (chat_id,),
             ).fetchall()
+        digests = self.recent_digests(chat_id, max(budget_tokens - system_cost, 0))
+        system_content = system_prompt
+        if digests:
+            block = "\n\nRECENT WORK (digests of your previous turns, newest last):\n" + "\n".join(
+                f"- {d}" for d in digests
+            )
+            system_content = system_prompt + block
+            system_cost = est_tokens(system_content)
         picked: list[sqlite3.Row] = []
         used = system_cost
         for row in rows:  # newest first; always keep at least the newest turn
@@ -87,7 +156,7 @@ class History:
             picked.append(row)
             used += row["est_tokens"]
         picked.reverse()
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
         messages.extend({"role": row["role"], "content": row["content"]} for row in picked)
         return messages
 

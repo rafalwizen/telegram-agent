@@ -11,6 +11,7 @@ from .config import Config
 from .glm_client import GLMClient, GLMError, is_quota_error
 from .history import History
 from .prompts import SYSTEM_PROMPT
+from .splitter import est_tokens
 from .tool_registry import tool_specs
 from .tools import ToolContext
 from .tools import dispatch as dispatch_tool
@@ -20,6 +21,18 @@ logger = logging.getLogger(__name__)
 
 # Reports (iteration, tool_name, args_summary) while a turn is running.
 ProgressFn = Callable[[int, str, str], Awaitable[None]]
+
+# Note injected when the in-turn token budget is exhausted: tools are no longer
+# offered and the model must produce its final answer.
+_BUDGET_NOTE = (
+    "[system note] Turn token budget reached — give your final answer now "
+    "without calling more tools."
+)
+
+
+def _turn_tokens(messages: list[dict]) -> int:
+    """Rough estimate of the tokens the in-turn message list will cost."""
+    return est_tokens(json.dumps(messages, ensure_ascii=False, default=str))
 
 
 class AgentError(Exception):
@@ -78,10 +91,14 @@ class Agent:
 
         ctx = ToolContext(chat_id=chat_id, workspace=self._cfg.workspace_dir, cfg=self._cfg)
         final: str | None = None
+        over_budget = False
+        events: list[dict[str, object]] = []
         for iteration in range(1, self._cfg.max_tool_iters + 1):
             try:
                 answer = await self._glm.chat(
-                    messages, model=self._cfg.glm_model, tools=tool_specs()
+                    messages,
+                    model=self._cfg.glm_model,
+                    tools=None if over_budget else tool_specs(),
                 )
             except GLMError as exc:
                 logger.error("GLM chat failed: %s", exc)
@@ -92,6 +109,10 @@ class Agent:
             tool_calls = getattr(answer, "tool_calls", None)
             if not tool_calls:
                 final = (answer.content or "").strip() or "*(empty response)*"
+                break
+            if over_budget and tool_calls:
+                # No tools were offered but the model still tried — stop here.
+                final = "I reached my turn token budget — please ask me to continue."
                 break
 
             # Re-serialize the assistant message as plain dicts (content may be None
@@ -122,6 +143,7 @@ class Agent:
                 except json.JSONDecodeError:
                     # Known GLM quirk: arguments arrive as a sometimes-broken JSON string.
                     args = {}
+                    summary = ""
                     result = "ERROR: tool arguments were not valid JSON"
                 else:
                     summary = json.dumps(args, ensure_ascii=False)[:80]
@@ -129,11 +151,32 @@ class Agent:
                         await on_progress(iteration, name, summary)
                     result = await dispatch_tool(name, args, ctx)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                events.append(
+                    {
+                        "iter": iteration,
+                        "tool": name,
+                        "args_summary": summary,
+                        "result": result[:500],
+                    }
+                )
                 logger.info(
                     "chat=%s iter=%d tool=%s result_len=%d", chat_id, iteration, name, len(result)
                 )
+            if _turn_tokens(messages) > self._cfg.turn_token_budget:
+                over_budget = True
+                messages.append({"role": "user", "content": _BUDGET_NOTE})
 
         if final is None:
             final = "I reached my tool-use limit for this message — please rephrase or continue."
+        if events:
+            # Persist the raw trajectory (debug only) and a compact digest that the
+            # next turn's context will include, so the agent remembers its own work.
+            self._history.append_tool_events(
+                chat_id, [json.dumps(e, ensure_ascii=False) for e in events]
+            )
+            digest = "; ".join(
+                f"{e['tool']}({e['args_summary'][:60]}) -> {e['result'][:80]}" for e in events
+            )
+            self._history.append_digest(chat_id, digest)
         self._history.append(chat_id, "assistant", final)
         return final

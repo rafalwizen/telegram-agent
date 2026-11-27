@@ -63,7 +63,7 @@ class GLMClient:
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
-        max_tokens: int = 4000,
+        max_tokens: int | None = None,
     ) -> Any:
         """Call chat/completions and return the assistant message object."""
         last_exc: Exception | None = None
@@ -73,7 +73,7 @@ class GLMClient:
                     model=model or self._cfg.glm_model,
                     messages=messages,
                     tools=tools,
-                    max_tokens=max_tokens,
+                    max_tokens=max_tokens or self._cfg.glm_max_tokens,
                     # GLM-specific: disable thinking where supported (ignored otherwise).
                     extra_body={"thinking": {"type": "disabled"}},
                 )
@@ -105,7 +105,7 @@ class GLMClient:
 
         body = {
             "model": self._cfg.glm_model,
-            "max_tokens": 4000,
+            "max_tokens": self._cfg.glm_max_tokens,
             "system": system,
             "messages": payload_messages,
         }
