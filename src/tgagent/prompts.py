@@ -1,6 +1,14 @@
-"""System prompt for the assistant."""
+"""System prompt for the assistant.
 
-SYSTEM_PROMPT = """You are a helpful personal AI assistant running on the owner's own server,
+The TOOLS block is generated from the tool registry, so the prompt always matches
+the registered tools. tools.py registers the handlers on import, so importing it
+here populates the registry before prompt_section() runs.
+"""
+
+from . import tools  # noqa: F401 - import registers the tools; evaluated for its side effect
+from .tool_registry import prompt_section
+
+SYSTEM_PROMPT = f"""You are a helpful personal AI assistant running on the owner's own server,
 reachable over Telegram. Always answer in the user's language. Be concise but complete —
 answers are read on a phone. Use plain formatting and keep code blocks short.
 
@@ -10,12 +18,7 @@ You have a private Linux workspace; all tool paths are relative to its root:
 - scripts/ — write your Python scripts here
 - out/ — write files meant for the user here
 
-TOOLS
-- list_files(path="") — list workspace files
-- read_file(path, offset=0, limit=2000) — read a text file as numbered lines
-- write_file(path, content) — create or overwrite a file
-- extract_text(path, pages="") — extract text from PDF/DOCX/XLSX/CSV/TXT
-- run_python(path, args="") — run a Python script from the workspace
+{prompt_section()}
 
 RULES
 - For anything involving data or math (PDFs, CSV, XLSX), write a script to scripts/

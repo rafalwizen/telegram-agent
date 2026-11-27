@@ -1,26 +1,24 @@
-"""Agent tool definitions (OpenAI function specs) and their dispatch."""
+"""Agent tool implementations (files, documents, Python sandbox).
+
+Handlers register themselves on the shared registry in tool_registry.py; the specs
+and the system-prompt TOOLS block are generated from that registry.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from .config import Config
 from .extract import extract_text
-from .sandbox import PathOutsideWorkspace, run_python, safe_path
+from .sandbox import run_python, safe_path
+from .tool_registry import ToolContext, dispatch, tool
+
+# Re-exports kept for existing callers and tests.
+__all__ = ["ToolContext", "dispatch"]
 
 MAX_LIST_ENTRIES = 400
 READ_LINE_LIMIT = 2000
-
-
-@dataclass
-class ToolContext:
-    chat_id: int
-    workspace: Path
-    cfg: Config
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -33,6 +31,22 @@ def _path_arg(args: dict[str, Any]) -> str:
     return str(args.get("path") or "")
 
 
+@tool(
+    "list_files",
+    description=("List files in the workspace (recursive), with sizes and modification times."),
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": ("Optional subdirectory to list, relative to the workspace root."),
+            }
+        },
+        "required": [],
+    },
+    signature='list_files(path="")',
+    prompt_description="list workspace files",
+)
 async def _tool_list_files(args: dict[str, Any], ctx: ToolContext) -> str:
     def run() -> str:
         root = safe_path(ctx.workspace, _path_arg(args))
@@ -52,6 +66,27 @@ async def _tool_list_files(args: dict[str, Any], ctx: ToolContext) -> str:
     return await asyncio.to_thread(run)
 
 
+@tool(
+    "read_file",
+    description="Read a text file from the workspace as numbered lines.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "File path relative to the workspace root.",
+            },
+            "offset": {"type": "integer", "description": "0-based line to start from."},
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of lines to return.",
+            },
+        },
+        "required": ["path"],
+    },
+    signature="read_file(path, offset=0, limit=2000)",
+    prompt_description="read a text file as numbered lines",
+)
 async def _tool_read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     def run() -> str:
         path = safe_path(ctx.workspace, _path_arg(args))
@@ -77,6 +112,25 @@ async def _tool_read_file(args: dict[str, Any], ctx: ToolContext) -> str:
     return await asyncio.to_thread(run)
 
 
+@tool(
+    "write_file",
+    description="Create or overwrite a text file in the workspace.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": (
+                    "File path relative to the workspace root, e.g. scripts/analyze.py."
+                ),
+            },
+            "content": {"type": "string", "description": "Full file content to write."},
+        },
+        "required": ["path", "content"],
+    },
+    signature="write_file(path, content)",
+    prompt_description="create or overwrite a file",
+)
 async def _tool_write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     def run() -> str:
         path = safe_path(ctx.workspace, _path_arg(args))
@@ -88,6 +142,29 @@ async def _tool_write_file(args: dict[str, Any], ctx: ToolContext) -> str:
     return await asyncio.to_thread(run)
 
 
+@tool(
+    "extract_text",
+    description=(
+        "Extract text from a document (PDF, DOCX, XLSX, CSV, TXT and similar). "
+        "For PDFs, 'pages' can select ranges like '1-5,8'."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "File path relative to the workspace root.",
+            },
+            "pages": {
+                "type": "string",
+                "description": "PDF pages to extract, e.g. '1-5,8'.",
+            },
+        },
+        "required": ["path"],
+    },
+    signature='extract_text(path, pages="")',
+    prompt_description="extract text from PDF/DOCX/XLSX/CSV/TXT",
+)
 async def _tool_extract_text(args: dict[str, Any], ctx: ToolContext) -> str:
     path = safe_path(ctx.workspace, _path_arg(args))
     pages = str(args.get("pages") or "")
@@ -95,6 +172,31 @@ async def _tool_extract_text(args: dict[str, Any], ctx: ToolContext) -> str:
     return _truncate(text, ctx.cfg.tool_result_limit)
 
 
+@tool(
+    "run_python",
+    description=(
+        "Run a Python script that exists in the workspace. Working directory is the "
+        "workspace root; stdout/stderr and the exit code are returned."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": (
+                    "Script path relative to the workspace root, e.g. scripts/analyze.py."
+                ),
+            },
+            "args": {
+                "type": "string",
+                "description": ("Optional command-line arguments for the script, as one string."),
+            },
+        },
+        "required": ["path"],
+    },
+    signature='run_python(path, args="")',
+    prompt_description="run a Python script from the workspace",
+)
 async def _tool_run_python(args: dict[str, Any], ctx: ToolContext) -> str:
     result = await run_python(
         _path_arg(args),
@@ -105,143 +207,3 @@ async def _tool_run_python(args: dict[str, Any], ctx: ToolContext) -> str:
         output_limit=ctx.cfg.tool_result_limit,
     )
     return _truncate(result, ctx.cfg.tool_result_limit)
-
-
-TOOLS: dict[str, Any] = {
-    "list_files": _tool_list_files,
-    "read_file": _tool_read_file,
-    "write_file": _tool_write_file,
-    "extract_text": _tool_extract_text,
-    "run_python": _tool_run_python,
-}
-
-TOOL_SPECS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "list_files",
-            "description": (
-                "List files in the workspace (recursive), with sizes and modification times."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Optional subdirectory to list, relative to the workspace root."
-                        ),
-                    }
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Read a text file from the workspace as numbered lines.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "File path relative to the workspace root.",
-                    },
-                    "offset": {"type": "integer", "description": "0-based line to start from."},
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum number of lines to return.",
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Create or overwrite a text file in the workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "File path relative to the workspace root, e.g. scripts/analyze.py."
-                        ),
-                    },
-                    "content": {"type": "string", "description": "Full file content to write."},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "extract_text",
-            "description": (
-                "Extract text from a document (PDF, DOCX, XLSX, CSV, TXT and similar). "
-                "For PDFs, 'pages' can select ranges like '1-5,8'."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "File path relative to the workspace root.",
-                    },
-                    "pages": {
-                        "type": "string",
-                        "description": "PDF pages to extract, e.g. '1-5,8'.",
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_python",
-            "description": (
-                "Run a Python script that exists in the workspace. Working directory is the "
-                "workspace root; stdout/stderr and the exit code are returned."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": (
-                            "Script path relative to the workspace root, e.g. scripts/analyze.py."
-                        ),
-                    },
-                    "args": {
-                        "type": "string",
-                        "description": (
-                            "Optional command-line arguments for the script, as one string."
-                        ),
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-]
-
-
-async def dispatch(name: str, args: dict[str, Any], ctx: ToolContext) -> str:
-    """Run a tool by name; failures come back as 'ERROR: ...' strings, never as exceptions."""
-    try:
-        handler = TOOLS.get(name)
-        if handler is None:
-            return f"ERROR: unknown tool '{name}'"
-        return await handler(args, ctx)
-    except (PathOutsideWorkspace, FileNotFoundError, IsADirectoryError, PermissionError) as exc:
-        return f"ERROR: {exc}"
-    except Exception as exc:  # noqa: BLE001 - a tool failure must not crash the agent loop
-        return f"ERROR: {type(exc).__name__}: {exc}"

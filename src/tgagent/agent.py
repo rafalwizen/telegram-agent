@@ -11,7 +11,8 @@ from .config import Config
 from .glm_client import GLMClient, GLMError, is_quota_error
 from .history import History
 from .prompts import SYSTEM_PROMPT
-from .tools import TOOL_SPECS, ToolContext
+from .tool_registry import tool_specs
+from .tools import ToolContext
 from .tools import dispatch as dispatch_tool
 from .vision import prepare_image
 
@@ -79,7 +80,9 @@ class Agent:
         final: str | None = None
         for iteration in range(1, self._cfg.max_tool_iters + 1):
             try:
-                answer = await self._glm.chat(messages, model=self._cfg.glm_model, tools=TOOL_SPECS)
+                answer = await self._glm.chat(
+                    messages, model=self._cfg.glm_model, tools=tool_specs()
+                )
             except GLMError as exc:
                 logger.error("GLM chat failed: %s", exc)
                 raise AgentError(
