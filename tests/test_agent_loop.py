@@ -110,6 +110,66 @@ async def test_max_iterations_returns_notice(tmp_path: Path, make_cfg):
     assert len(fake.calls) == 2
 
 
+async def test_turn_budget_stops_offering_tools(tmp_path: Path, make_cfg):
+    # Small budget: after the first (large) tool round the agent must wrap up.
+    cfg = make_cfg(max_tool_iters=10, turn_token_budget=700)
+    big_write = _tool_call("c1", "write_file", {"path": "big.txt", "content": "x" * 4000})
+    fake = FakeGLM(
+        [
+            _message(tool_calls=[big_write]),
+            _message(content="Wrapped up as instructed."),
+        ]
+    )
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        out = await agent.handle_turn(1, "write a big file")
+    finally:
+        history.close()
+
+    assert out == "Wrapped up as instructed."
+    assert len(fake.calls) == 2
+    # The wrap-up call was made without tools offered.
+    _, _, tools_offered = fake.calls[1]
+    assert tools_offered is None
+    # The budget note reached the model as the last message.
+    second_messages, _, _ = fake.calls[1]
+    assert "budget reached" in second_messages[-1]["content"]
+
+
+async def test_digest_written_after_tool_turn(tmp_path: Path, make_cfg):
+    cfg = make_cfg(max_tool_iters=4)
+    fake = FakeGLM(
+        [
+            _message(
+                tool_calls=[
+                    _tool_call(
+                        "c1", "write_file", {"path": "scripts/hi.py", "content": "print('hi')"}
+                    )
+                ]
+            ),
+            _message(content="Done."),
+        ]
+    )
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        await agent.handle_turn(1, "write a script")
+        digests = history.recent_digests(1, budget_tokens=1000)
+    finally:
+        history.close()
+
+    assert len(digests) == 1
+    assert "write_file" in digests[0]
+    # The next turn's context carries the digest inside the system message.
+    history = History(tmp_path / "bot.db")
+    try:
+        messages = history.build_context(1, "SYSTEM", budget_tokens=1000)
+    finally:
+        history.close()
+    assert "write_file" in messages[0]["content"]
+
+
 async def test_plain_answer_without_tools(tmp_path: Path, make_cfg):
     cfg = make_cfg()
     fake = FakeGLM([_message(content="Just an answer.")])
