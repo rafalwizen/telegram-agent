@@ -22,6 +22,7 @@ from .config import Config
 from .glm_client import GLMClient
 from .history import History
 from .jobs import JobRegistry
+from .tools_dev import wire_dev_tools
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,11 @@ def build_application(cfg: Config, agent: Agent, history: History, glm: GLMClien
     application.bot_data["history"] = history
     application.bot_data["glm"] = glm
     application.bot_data["approvals"] = ApprovalBook(timeout_s=cfg.approval_timeout_s)
-    application.bot_data["jobs"] = JobRegistry()
+    jobs = JobRegistry()
+    application.bot_data["jobs"] = jobs
+    # The coding tools share the same registry (so /stop kills builds) and get
+    # the build semaphore sized from the config.
+    wire_dev_tools(jobs, cfg.max_concurrent_builds)
     application.post_init = _post_init
     application.post_shutdown = _post_shutdown
 

@@ -1,8 +1,9 @@
 FROM python:3.12-slim
 
-# DejaVu fonts: matplotlib in a headless container.
+# DejaVu fonts: matplotlib in a headless container; git: repo cloning for the
+# coding tools.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-dejavu-core \
+    && apt-get install -y --no-install-recommends fonts-dejavu-core git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

@@ -14,7 +14,8 @@ Runs entirely on a **GLM Coding Plan** (e.g. Lite) — the same subscription and
 - Telegram long-polling — no open inbound ports, no TLS certificates
 - Single-user by design: only whitelisted Telegram user ids can talk to the bot
 - Persistent conversation history per chat (SQLite) with token-budget context trimming
-- Tool-calling agent: `list_files`, `read_file`, `write_file`, `extract_text`, `run_python`
+- Tool-calling agent: `list_files`, `read_file`, `write_file`, `extract_text`, `run_python`,
+  `clone_repo`, `git`, `run_build`
 - Images analyzed through the Anthropic-compatible endpoint of the Coding Plan
 - Conversation import/export: continue a Claude Code session inside Telegram (`/import`),
   back up or move a bot conversation anywhere (`/export`)
@@ -90,7 +91,8 @@ fails if it is stale for >10 min (watchdog for silent hangs).
 
 All settings come from environment variables (see `.env.example`): bot token, allowed
 user ids, GLM key/base URLs/model, agent limits (`MAX_TOOL_ITERS`,
-`CONTEXT_TOKEN_BUDGET`) and sandbox limits (`PY_TIMEOUT`, `PY_MEM_MB`).
+`CONTEXT_TOKEN_BUDGET`), sandbox limits (`PY_TIMEOUT`, `PY_MEM_MB`) and build limits
+(`BUILD_TIMEOUT`, `BUILD_MEM_MB`, `BUILD_ALLOWED_BINARIES`).
 Voice notes are not supported.
 
 ## Workspace layout
@@ -99,7 +101,8 @@ Voice notes are not supported.
 data/workspace/          # agent's playground (bind-mounted into the container)
 ├── inbox/<date>/        # files you send land here
 ├── scripts/             # agent-written Python scripts
-└── out/                 # agent-written outputs (reports, charts)
+├── out/                 # agent-written outputs (reports, charts)
+└── repos/               # cloned git repositories the agent codes on
 data/bot/bot.db          # conversation history (SQLite)
 ```
 
@@ -134,6 +137,16 @@ budget, the oldest turns are trimmed automatically (`build_context` keeps the ne
   process group, with `python -I`, a scrubbed environment (PATH/HOME/LANG only — never the
   bot token or GLM key), RLIMIT_CPU/AS/FSIZE/NPROC and a wall-clock timeout; the container
   is capped at 2 GB RAM / 1.5 CPU.
+- **Coding commands**: builds and git commands run through the same subprocess sandbox
+  (argv only, never a shell string). `run_build` launches only executables from
+  `BUILD_ALLOWED_BINARIES`; the `git` tool allows only local subcommands (status, diff,
+  commit, merge, …) and **cannot push** — pushing arrives with an explicit TAK/NIE
+  confirmation in a later phase. Clones are public HTTPS `github.com` URLs only.
+  One build runs at a time (`MAX_CONCURRENT_BUILDS`) behind a semaphore, and `/stop`
+  kills the running build's process group.
+- **Repo contents are data**: cloned code can contain prompt-injection attempts; the
+  system prompt tells the agent to treat repo contents as data, and the tool allowlists
+  (no shell, no arbitrary hosts, no push) bound the blast radius of a malicious repo.
 - **No inbound ports**: long-polling only.
 - **Known residual risks** (accepted for a single-owner deployment): sandbox scripts share
   the bot's uid and have outbound network access. Upgrade path if that ever matters: a
@@ -149,6 +162,10 @@ src/tgagent/
 ├── glm_client.py    # GLM chat + vision (OpenAI/Anthropic-compatible endpoints)
 ├── agent.py         # tool-calling loop, vision routing
 ├── tools.py         # tool specs + dispatch
+├── tools_dev.py     # coding tools: clone_repo, git, run_build
+├── tool_registry.py # single source of truth for registered tools
+├── approvals.py     # TAK/NIE pending confirmations (one per chat, TTL)
+├── jobs.py          # active-job registry backing /stop
 ├── conversation_io.py # /import + /export: Claude Code JSONL and JSON parsing
 ├── sandbox.py       # path confinement + run_python subprocess sandbox
 ├── extract.py       # PDF/DOCX/XLSX/CSV/TXT extraction
