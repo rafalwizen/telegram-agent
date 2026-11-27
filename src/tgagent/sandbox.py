@@ -1,4 +1,4 @@
-"""Sandboxed Python execution and workspace path confinement."""
+"""Sandboxed subprocess execution and workspace path confinement."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +37,9 @@ def safe_path(workspace: Path, rel: str) -> Path:
     return candidate
 
 
-def _sandbox_env(workspace: Path) -> dict[str, str]:
+def _sandbox_env(home: Path) -> dict[str, str]:
     env = {key: os.environ[key] for key in ENV_WHITELIST if key in os.environ}
-    env["HOME"] = str(workspace)
+    env["HOME"] = str(home)
     env.setdefault("LANG", "C.UTF-8")
     env["PYTHONIOENCODING"] = "utf-8"
     if not IS_POSIX:
@@ -96,27 +97,36 @@ def _format_result(exit_code: int, stdout: bytes, stderr: bytes, output_limit: i
     return text
 
 
-async def run_python(
-    script_rel: str,
-    args: str,
-    workspace: Path,
+async def run_argv(
+    argv: list[str],
+    cwd: Path,
     *,
     timeout_s: int,
     mem_mb: int,
     output_limit: int,
+    home: Path | None = None,
+    env_extra: dict[str, str] | None = None,
+    on_spawn: Callable[[Callable[[], None]], None] | None = None,
 ) -> str:
-    """Run a workspace Python script in a restricted subprocess; return formatted output."""
-    script = safe_path(workspace, script_rel)
-    if script.suffix != ".py":
-        raise ValueError(f"not a Python script: {script_rel!r}")
-    if not script.is_file():
-        raise FileNotFoundError(f"script not found: {script_rel}")
+    """Run ``argv`` (never a shell string) in a restricted subprocess; return formatted output.
 
-    # -I: isolated mode — no user site-packages, PYTHON* env vars are ignored.
-    argv = [sys.executable, "-I", script_rel.replace("\\", "/"), *shlex.split(args or "")]
+    ``home`` overrides HOME in the sandbox env (default: ``cwd``); use it to keep
+    HOME at the workspace root while running inside a repo directory. ``env_extra``
+    is merged over the tiny whitelist env — it is set by tool code, never by model
+    arguments. ``on_spawn`` is called right after the process starts, with a kill
+    closure the caller can wire into a JobRegistry for /stop.
+    """
+    if not argv or not all(isinstance(part, str) and part for part in argv):
+        raise ValueError(f"argv must be a non-empty list of non-empty strings: {argv!r}")
+    if not cwd.is_dir():
+        raise FileNotFoundError(f"working directory not found: {cwd}")
+    env = _sandbox_env(cwd if home is None else home)
+    if env_extra:
+        env.update(env_extra)
+
     popen_kwargs: dict[str, Any] = {
-        "cwd": str(workspace),
-        "env": _sandbox_env(workspace),
+        "cwd": str(cwd),
+        "env": env,
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
     }
@@ -127,9 +137,39 @@ async def run_python(
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
     proc = await asyncio.create_subprocess_exec(*argv, **popen_kwargs)
+    if on_spawn is not None:
+        on_spawn(lambda: asyncio.get_running_loop().create_task(_kill_process_tree(proc)))
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
     except TimeoutError:
         await _kill_process_tree(proc)
-        return f"ERROR: script exceeded the {timeout_s}s time limit and was killed."
+        return f"ERROR: command exceeded the {timeout_s}s time limit and was killed."
     return _format_result(proc.returncode or 0, stdout, stderr, output_limit)
+
+
+async def run_python(
+    script_rel: str,
+    args: str,
+    workspace: Path,
+    *,
+    timeout_s: int,
+    mem_mb: int,
+    output_limit: int,
+) -> str:
+    """Run a workspace Python script in a restricted subprocess (thin run_argv wrapper)."""
+    script = safe_path(workspace, script_rel)
+    if script.suffix != ".py":
+        raise ValueError(f"not a Python script: {script_rel!r}")
+    if not script.is_file():
+        raise FileNotFoundError(f"script not found: {script_rel}")
+
+    # -I: isolated mode — no user site-packages, PYTHON* env vars are ignored.
+    argv = [sys.executable, "-I", script_rel.replace("\\", "/"), *shlex.split(args or "")]
+    return await run_argv(
+        argv,
+        workspace,
+        timeout_s=timeout_s,
+        mem_mb=mem_mb,
+        output_limit=output_limit,
+        home=workspace,
+    )

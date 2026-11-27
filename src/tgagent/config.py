@@ -10,6 +10,10 @@ class ConfigError(Exception):
     """Raised when required environment variables are missing or invalid."""
 
 
+# Executables the run_build tool may launch (BUILD_ALLOWED_BINARIES overrides this).
+DEFAULT_BUILD_BINARIES = ("python", "pip", "make", "pytest", "ruff", "git")
+
+
 class Config:
     """Typed, immutable runtime configuration loaded from the environment."""
 
@@ -35,6 +39,9 @@ class Config:
         approval_timeout_s: int = 120,
         max_concurrent_builds: int = 1,
         drop_pending_updates: bool = True,
+        build_timeout_s: int = 600,
+        build_mem_mb: int = 1024,
+        build_allowed_binaries: tuple[str, ...] = DEFAULT_BUILD_BINARIES,
     ) -> None:
         self.telegram_token = telegram_token
         self.allowed_ids = allowed_ids
@@ -55,6 +62,9 @@ class Config:
         self.approval_timeout_s = approval_timeout_s
         self.max_concurrent_builds = max_concurrent_builds
         self.drop_pending_updates = drop_pending_updates
+        self.build_timeout_s = build_timeout_s
+        self.build_mem_mb = build_mem_mb
+        self.build_allowed_binaries = build_allowed_binaries
 
 
 def _require(name: str) -> str:
@@ -86,6 +96,17 @@ def _bool_env(name: str, default: bool) -> bool:
     if raw in ("0", "false", "no", "off"):
         return False
     raise ConfigError(f"{name} must be a boolean, got: {raw!r}")
+
+
+def _csv_env(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse a comma-separated list env var; lowercased, trimmed, order preserved."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    items = tuple(dict.fromkeys(part.strip().lower() for part in raw.split(",") if part.strip()))
+    if not items:
+        raise ConfigError(f"{name} must be a comma-separated list, got: {raw!r}")
+    return items
 
 
 def _parse_ids(raw: str) -> frozenset[int]:
@@ -129,5 +150,8 @@ def load_config() -> Config:
         approval_timeout_s=_int_env("APPROVAL_TIMEOUT_S", 120),
         max_concurrent_builds=_int_env("MAX_CONCURRENT_BUILDS", 1),
         drop_pending_updates=_bool_env("DROP_PENDING_UPDATES", True),
+        build_timeout_s=_int_env("BUILD_TIMEOUT", 600),
+        build_mem_mb=_int_env("BUILD_MEM_MB", 1024),
+        build_allowed_binaries=_csv_env("BUILD_ALLOWED_BINARIES", DEFAULT_BUILD_BINARIES),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
     )
