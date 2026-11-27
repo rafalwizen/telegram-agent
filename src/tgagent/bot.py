@@ -9,6 +9,7 @@ from telegram import BotCommand
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     filters,
@@ -16,9 +17,11 @@ from telegram.ext import (
 
 from . import handlers
 from .agent import Agent
+from .approvals import ApprovalBook
 from .config import Config
 from .glm_client import GLMClient
 from .history import History
+from .jobs import JobRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +33,10 @@ BOT_COMMANDS = [
     BotCommand("new", "start a fresh conversation (clear context)"),
     BotCommand("status", "model and context stats"),
     BotCommand("files", "list files in my workspace"),
-    BotCommand("clear_files", "delete all workspace files (confirm with 'yes')"),
+    BotCommand("clear_files", "delete all workspace files (TAK/NIE buttons)"),
     BotCommand("import", "load a conversation from a Claude Code .jsonl or JSON file"),
     BotCommand("export", "download this conversation as a JSON file"),
+    BotCommand("stop", "stop the running build or command"),
 ]
 
 
@@ -76,6 +80,8 @@ def build_application(cfg: Config, agent: Agent, history: History, glm: GLMClien
     application.bot_data["agent"] = agent
     application.bot_data["history"] = history
     application.bot_data["glm"] = glm
+    application.bot_data["approvals"] = ApprovalBook(timeout_s=cfg.approval_timeout_s)
+    application.bot_data["jobs"] = JobRegistry()
     application.post_init = _post_init
     application.post_shutdown = _post_shutdown
 
@@ -86,6 +92,9 @@ def build_application(cfg: Config, agent: Agent, history: History, glm: GLMClien
     application.add_handler(CommandHandler("clear_files", handlers.cmd_clear_files))
     application.add_handler(CommandHandler("import", handlers.cmd_import))
     application.add_handler(CommandHandler("export", handlers.cmd_export))
+    application.add_handler(CommandHandler("stop", handlers.cmd_stop))
+    # TAK/NIE inline buttons; resolve the chat's pending approval.
+    application.add_handler(CallbackQueryHandler(handlers.on_confirm, pattern=r"^approve:"))
     application.add_handler(MessageHandler(~filters.COMMAND, handlers.on_message))
     application.add_error_handler(handlers.on_error)
     return application

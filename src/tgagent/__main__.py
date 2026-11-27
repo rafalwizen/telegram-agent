@@ -42,8 +42,9 @@ def main() -> None:
             # A fresh Application per attempt: run_polling() may only be called once.
             application = build_application(cfg, agent, history, glm)
             try:
-                # Drop messages sent while the bot was down; we only want fresh updates.
-                application.run_polling(drop_pending_updates=True)
+                # By default drop messages sent while the bot was down; we only want
+                # fresh updates. DROP_PENDING_UPDATES=false keeps them instead.
+                application.run_polling(drop_pending_updates=cfg.drop_pending_updates)
                 return  # clean shutdown (SIGTERM/SIGINT)
             except (telegram.error.TimedOut, telegram.error.NetworkError) as exc:
                 # Transient connectivity problems must not crash the bot;

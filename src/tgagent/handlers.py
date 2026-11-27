@@ -11,14 +11,16 @@ from datetime import datetime
 from pathlib import Path
 
 import telegram.error
-from telegram import Document, Message, Update
+from telegram import Document, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.ext import ContextTypes
 
 from .agent import Agent, AgentError
+from .approvals import ApprovalBook
 from .attachments import AttachmentError, attachment_note, save_document, save_photo
 from .config import Config
 from .conversation_io import ConversationIOError, messages_to_json, parse_conversation
 from .history import History
+from .jobs import JobRegistry
 from .splitter import split_for_telegram
 
 logger = logging.getLogger(__name__)
@@ -86,6 +88,14 @@ def _history(context: ContextTypes.DEFAULT_TYPE) -> History:
     return context.bot_data["history"]
 
 
+def _approvals(context: ContextTypes.DEFAULT_TYPE) -> ApprovalBook:
+    return context.bot_data["approvals"]
+
+
+def _jobs(context: ContextTypes.DEFAULT_TYPE) -> JobRegistry:
+    return context.bot_data["jobs"]
+
+
 def is_allowed(update: Update, allowed_ids: frozenset[int]) -> bool:
     """Return True only for updates coming from a whitelisted user."""
     user = update.effective_user
@@ -122,6 +132,51 @@ async def _reply_safe(message: Message, text: str) -> None:
             await asyncio.sleep(2.0)
 
 
+async def request_approval(
+    message: Message, context: ContextTypes.DEFAULT_TYPE, description: str
+) -> bool:
+    """Send a TAK/NIE inline keyboard and await the decision (timeout = no)."""
+    cfg = _config(context)
+    book = _approvals(context)
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("TAK ✅", callback_data="approve:yes"),
+                InlineKeyboardButton("NIE ❌", callback_data="approve:no"),
+            ]
+        ]
+    )
+    prompt = await message.reply_text(
+        f"⚠️ {description}\n\n(auto-deny after {cfg.approval_timeout_s} s)",
+        reply_markup=keyboard,
+    )
+    approved = await book.wait(message.chat_id, description)
+    outcome = "✅ Confirmed." if approved else "❌ Cancelled."
+    await _edit_text(prompt, f"{description}\n\n{outcome}")
+    return approved
+
+
+async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle a TAK/NIE button press: resolve the chat's pending approval."""
+    query = update.callback_query
+    if query is None:
+        return
+    cfg = _config(context)
+    if not is_allowed(update, cfg.allowed_ids):
+        return
+    chat = update.effective_chat
+    try:
+        # Answer first so the button spinner always clears, whatever happens next.
+        await query.answer()
+    except telegram.error.TelegramError:
+        logger.warning("answer_callback_query failed", exc_info=True)
+    if chat is None:
+        return
+    approved = (query.data or "") == "approve:yes"
+    # False return means the approval already timed out; the waiter handled the rest.
+    _approvals(context).resolve(chat.id, approved)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start and /help."""
     cfg = _config(context)
@@ -137,9 +192,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/new — start a fresh conversation (clear context)\n"
         "/status — current model and context stats\n"
         "/files — list files in my workspace\n"
-        "/clear_files — delete all workspace files (needs confirmation)\n"
+        "/clear_files — delete all workspace files (TAK/NIE buttons)\n"
         "/import — load a conversation from a file (Claude Code .jsonl or JSON)\n"
-        "/export — download this conversation as a JSON file",
+        "/export — download this conversation as a JSON file\n"
+        "/stop — stop the running build or command",
     )
 
 
@@ -190,22 +246,18 @@ async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_clear_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /clear_files: delete all workspace files; requires 'yes' confirmation."""
+    """Handle /clear_files: delete all workspace files after TAK/NIE confirmation."""
     cfg = _config(context)
     if not is_allowed(update, cfg.allowed_ids):
         return
     message = update.effective_message
     if message is None:
         return
-    args = context.args or []
-    if not args or args[0].lower() not in ("yes", "tak"):
-        preview = await asyncio.to_thread(list_workspace_files, cfg.workspace_dir, 15)
-        await _reply_safe(
-            message,
-            "⚠️ This will delete ALL files in my workspace (inbox, scripts, out):\n"
-            f"{preview}\n\n"
-            "Run /clear_files yes to confirm.",
-        )
+    preview = await asyncio.to_thread(list_workspace_files, cfg.workspace_dir, 15)
+    approved = await request_approval(
+        message, context, "Delete ALL files in my workspace (inbox, scripts, out):\n" + preview
+    )
+    if not approved:
         return
     removed, freed = await asyncio.to_thread(clear_workspace, cfg.workspace_dir)
     await _reply_safe(
@@ -213,6 +265,21 @@ async def cmd_clear_files(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"🗑 Removed {removed} files ({freed / 1e6:.1f} MB). "
         "inbox/, scripts/ and out/ were recreated empty.",
     )
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /stop: kill the job (build, long command) running in this chat."""
+    cfg = _config(context)
+    if not is_allowed(update, cfg.allowed_ids):
+        return
+    message = update.effective_message
+    if message is None:
+        return
+    job = _jobs(context).stop(message.chat_id)
+    if job is None:
+        await _reply_safe(message, "Nothing is running in this chat.")
+        return
+    await _reply_safe(message, f"⏹ Stopping: {job.description}")
 
 
 def _import_pending(chat_id: int) -> bool:
@@ -380,6 +447,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     async with LOCKS[chat_id]:
         placeholder = await message.reply_text("…")
         last_edit = 0.0
+        started = time.monotonic()
 
         async def on_progress(iteration: int, tool: str, summary: str) -> None:
             nonlocal last_edit
@@ -387,7 +455,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             if now - last_edit < PROGRESS_EDIT_INTERVAL:
                 return
             last_edit = now
-            await _edit_text(placeholder, f"⚙️ {tool} ({iteration}/{cfg.max_tool_iters})…")
+            elapsed = int(now - started)
+            await _edit_text(
+                placeholder, f"⚙️ {tool} ({iteration}/{cfg.max_tool_iters}, {elapsed} s)…"
+            )
 
         try:
             final = await _agent(context).handle_turn(

@@ -32,6 +32,9 @@ class Config:
         log_level: str,
         glm_max_tokens: int = 4000,
         turn_token_budget: int = 60000,
+        approval_timeout_s: int = 120,
+        max_concurrent_builds: int = 1,
+        drop_pending_updates: bool = True,
     ) -> None:
         self.telegram_token = telegram_token
         self.allowed_ids = allowed_ids
@@ -49,6 +52,9 @@ class Config:
         self.log_level = log_level
         self.glm_max_tokens = glm_max_tokens
         self.turn_token_budget = turn_token_budget
+        self.approval_timeout_s = approval_timeout_s
+        self.max_concurrent_builds = max_concurrent_builds
+        self.drop_pending_updates = drop_pending_updates
 
 
 def _require(name: str) -> str:
@@ -69,6 +75,17 @@ def _int_env(name: str, default: int, *, minimum: int = 1) -> int:
     if value < minimum:
         raise ConfigError(f"{name} must be >= {minimum}, got: {value}")
     return value
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{name} must be a boolean, got: {raw!r}")
 
 
 def _parse_ids(raw: str) -> frozenset[int]:
@@ -109,5 +126,8 @@ def load_config() -> Config:
         py_mem_mb=_int_env("PY_MEM_MB", 1536),
         glm_max_tokens=_int_env("GLM_MAX_TOKENS", 4000),
         turn_token_budget=_int_env("TURN_TOKEN_BUDGET", 60000),
+        approval_timeout_s=_int_env("APPROVAL_TIMEOUT_S", 120),
+        max_concurrent_builds=_int_env("MAX_CONCURRENT_BUILDS", 1),
+        drop_pending_updates=_bool_env("DROP_PENDING_UPDATES", True),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
     )
