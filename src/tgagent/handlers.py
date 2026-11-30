@@ -207,7 +207,10 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     if message is None:
         return
-    _history(context).reset(message.chat_id)
+    # Queue behind a running agent turn, so the turn's final message cannot
+    # land in the history after the reset.
+    async with LOCKS[message.chat_id]:
+        _history(context).reset(message.chat_id)
     await _reply_safe(message, "🧹 Context cleared — we start fresh.")
 
 
@@ -253,13 +256,17 @@ async def cmd_clear_files(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     message = update.effective_message
     if message is None:
         return
-    preview = await asyncio.to_thread(list_workspace_files, cfg.workspace_dir, 15)
-    approved = await request_approval(
-        message, context, "Delete ALL files in my workspace (inbox, scripts, out):\n" + preview
-    )
-    if not approved:
-        return
-    removed, freed = await asyncio.to_thread(clear_workspace, cfg.workspace_dir)
+    # Queue behind a running agent turn: concurrent updates could otherwise run
+    # rmtree under a live build, deleting the very files that build is using.
+    # /stop deliberately takes no lock — it is the escape hatch for stuck turns.
+    async with LOCKS[message.chat_id]:
+        preview = await asyncio.to_thread(list_workspace_files, cfg.workspace_dir, 15)
+        approved = await request_approval(
+            message, context, "Delete ALL files in my workspace (inbox, scripts, out):\n" + preview
+        )
+        if not approved:
+            return
+        removed, freed = await asyncio.to_thread(clear_workspace, cfg.workspace_dir)
     await _reply_safe(
         message,
         f"🗑 Removed {removed} files ({freed / 1e6:.1f} MB). "

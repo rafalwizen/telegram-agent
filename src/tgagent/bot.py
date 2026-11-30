@@ -73,6 +73,13 @@ def build_application(cfg: Config, agent: Agent, history: History, glm: GLMClien
     application: Application = (
         ApplicationBuilder()
         .token(cfg.telegram_token)
+        # Handlers may await user input (TAK/NIE buttons) or run long agent turns.
+        # With PTB's default sequential processing, the follow-up update (the very
+        # button press a handler is waiting for, or /stop during a build) would sit
+        # in the queue unprocessed and the waiting handler would deadlock until its
+        # timeout. Concurrent processing frees the queue; per-chat locks in
+        # handlers.py still serialize agent turns within one chat.
+        .concurrent_updates(True)
         .get_updates_read_timeout(30)
         .connect_timeout(30)
         .build()
