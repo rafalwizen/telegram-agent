@@ -1,6 +1,6 @@
 """Registry tests: specs and prompt section must stay byte-identical to the
 hand-written originals (the Phase 1 refactor must not move model behavior), plus
-the Phase 4 coding tools appended in registration order."""
+the Phase 4/5 coding tools appended in registration order."""
 
 from __future__ import annotations
 
@@ -220,6 +220,62 @@ GOLDEN_SPECS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "push_repo",
+            "description": (
+                "Push a cloned repository (repos/<repo>) to its GitHub origin over HTTPS, "
+                "using the server's GITHUB_TOKEN for authentication. Asks the user for "
+                "TAK/NIE confirmation before pushing. With branch='' pushes the current "
+                "branch; a branch name pushes that branch. Never force-pushes."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "repo": {
+                        "type": "string",
+                        "description": "Directory name under repos/, e.g. 'myproject'.",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "Branch to push; empty means the current branch.",
+                    },
+                },
+                "required": ["repo"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "github_api",
+            "description": (
+                "Call the GitHub REST API (https://api.github.com by default) with the "
+                "server's GITHUB_TOKEN. 'path' is an API path like '/repos/owner/repo' or "
+                "'/user'. GET runs directly; POST, PATCH, PUT and DELETE ask the user for "
+                "TAK/NIE confirmation first, with 'body' as the JSON payload."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method: GET, POST, PATCH, PUT or DELETE.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "API path starting with '/', e.g. '/repos/owner/repo'.",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "JSON body for non-GET requests.",
+                    },
+                },
+                "required": ["method", "path"],
+            },
+        },
+    },
 ]
 
 GOLDEN_TOOLS_BLOCK = """TOOLS
@@ -230,7 +286,9 @@ GOLDEN_TOOLS_BLOCK = """TOOLS
 - run_python(path, args="") — run a Python script from the workspace
 - clone_repo(url, name="") — clone a public GitHub repository into repos/
 - git(repo, args) — run an allowed git subcommand in a cloned repo
-- run_build(repo, command, timeout_s=600) — run an allowed build/test command in a cloned repo"""
+- run_build(repo, command, timeout_s=600) — run an allowed build/test command in a cloned repo
+- push_repo(repo, branch="") — push a cloned repo to GitHub (asks the user first)
+- github_api(method, path, body="") — GitHub REST API call (changes ask the user first)"""
 
 
 def test_specs_match_previous_snapshot():
@@ -257,6 +315,8 @@ def test_registered_names():
         "clone_repo",
         "git",
         "run_build",
+        "push_repo",
+        "github_api",
     ]
 
 
@@ -266,4 +326,18 @@ def test_all_registered_handlers_callable():
     for tdef in REGISTRY.values():
         assert callable(tdef.handler)
         assert inspect.iscoroutinefunction(tdef.handler)
-        assert tdef.approval is None  # reserved for later phases
+        # Approval gate: None, a static category, or a per-call callable.
+        assert tdef.approval is None or isinstance(tdef.approval, str) or callable(tdef.approval)
+
+
+def test_gated_tools_declare_approval_and_enabled():
+    assert REGISTRY["push_repo"].approval == "push"
+    assert REGISTRY["push_repo"].enabled is not None
+    assert callable(REGISTRY["github_api"].approval)
+    assert REGISTRY["github_api"].enabled is not None
+    # Read-only GitHub calls are not gated; only changes are.
+    assert REGISTRY["github_api"].approval("github_api", {"method": "GET", "path": "/user"}) is None
+    assert (
+        REGISTRY["github_api"].approval("github_api", {"method": "POST", "path": "/user/repos"})
+        == "github"
+    )
