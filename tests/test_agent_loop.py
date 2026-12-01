@@ -6,8 +6,15 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
+from tgagent import (
+    tools as _tools_module,  # noqa: F401 - imported before tools_dev: registry order
+)
+from tgagent import (
+    tools_dev,
+)
 from tgagent.agent import Agent, AgentError
 from tgagent.glm_client import GLMError
 from tgagent.history import History
@@ -245,3 +252,116 @@ async def test_window_limit_gets_friendly_message(tmp_path: Path, make_cfg):
             await agent.handle_turn(1, "hello")
     finally:
         history.close()
+
+
+# --- gated tools: the approval flow through the agent loop ---
+
+_GH_TOKEN = "ghp_test_token_123456"
+
+
+def _mock_github(monkeypatch, handler) -> list[httpx.Request]:
+    seen: list[httpx.Request] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(
+        tools_dev,
+        "_api_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(recording), timeout=5.0),
+    )
+    return seen
+
+
+async def test_gated_tool_approved_runs(tmp_path: Path, make_cfg, monkeypatch):
+    seen = _mock_github(monkeypatch, lambda request: httpx.Response(201, text='{"id": 7}'))
+    cfg = make_cfg(github_token=_GH_TOKEN)
+    fake = FakeGLM(
+        [
+            _message(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "github_api",
+                        {
+                            "method": "POST",
+                            "path": "/user/repos",
+                            "body": '{"name": "demo"}',
+                        },
+                    )
+                ]
+            ),
+            _message(content="Created the repo."),
+        ]
+    )
+    approvals: list[str] = []
+
+    async def on_approval(description: str) -> bool:
+        approvals.append(description)
+        return True
+
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        out = await agent.handle_turn(1, "create a repo called demo", on_approval=on_approval)
+    finally:
+        history.close()
+
+    assert out == "Created the repo."
+    # The user was asked exactly once, with the exact arguments shown.
+    assert len(approvals) == 1
+    assert "github_api" in approvals[0]
+    assert _GH_TOKEN not in approvals[0]
+    assert seen[0].method == "POST"
+    # The tool result reached the model on the next call.
+    second_messages, _, _ = fake.calls[1]
+    tool_result = next(m for m in second_messages if m["role"] == "tool")
+    assert "HTTP 201" in tool_result["content"]
+
+
+async def test_gated_tool_declined_reports_error_to_model(tmp_path: Path, make_cfg, monkeypatch):
+    _mock_github(monkeypatch, lambda request: httpx.Response(200, text="{}"))
+    cfg = make_cfg(github_token=_GH_TOKEN)
+    fake = FakeGLM(
+        [
+            _message(
+                tool_calls=[
+                    _tool_call("c1", "github_api", {"method": "DELETE", "path": "/repos/o/r"})
+                ]
+            ),
+            _message(content="Okay, leaving it alone."),
+        ]
+    )
+
+    async def deny(description: str) -> bool:
+        return False
+
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        out = await agent.handle_turn(1, "delete that repo", on_approval=deny)
+    finally:
+        history.close()
+
+    assert out == "Okay, leaving it alone."
+    second_messages, _, _ = fake.calls[1]
+    tool_result = next(m for m in second_messages if m["role"] == "tool")
+    assert "did not approve" in tool_result["content"]
+
+
+async def test_disabled_gated_tools_not_offered(tmp_path: Path, make_cfg):
+    cfg = make_cfg()  # no GITHUB_TOKEN configured
+    fake = FakeGLM([_message(content="Hi.")])
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        await agent.handle_turn(1, "hi")
+    finally:
+        history.close()
+
+    _, _, tools_offered = fake.calls[0]
+    names = [t["function"]["name"] for t in tools_offered]
+    assert "github_api" not in names
+    assert "push_repo" not in names
+    assert "write_file" in names  # ungated tools are unaffected

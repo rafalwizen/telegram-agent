@@ -8,12 +8,15 @@ responsive, and register a Job in the wired JobRegistry so /stop can kill them.
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 import shlex
 import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from .jobs import Job, JobRegistry
 from .sandbox import run_argv, safe_path
@@ -60,6 +63,12 @@ GIT_ENV = {
 # Public repos over HTTPS only; no ssh/scp/file transports in v1.
 CLONE_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+/?$")
 REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
+# Branch names for push_repo: no leading dash (would look like a git flag),
+# no "..", at most 200 chars; slashes allowed (feature/x).
+BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,199}$")
+
+# HTTP methods the github_api tool accepts.
+HTTP_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 
 
 def wire_dev_tools(jobs: JobRegistry | None, max_concurrent_builds: int) -> None:
@@ -83,6 +92,11 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return f"{text[:limit]}\n... (truncated)"
+
+
+def _api_client() -> httpx.AsyncClient:
+    """HTTP client for the pinned API hosts (tests swap in MockTransport)."""
+    return httpx.AsyncClient(timeout=httpx.Timeout(60.0))
 
 
 def _check_name(name: str) -> str | None:
@@ -338,3 +352,139 @@ async def _tool_run_build(args: dict[str, Any], ctx: ToolContext) -> str:
         output_limit=ctx.cfg.tool_result_limit,
     )
     return _truncate(result, ctx.cfg.tool_result_limit)
+
+
+@tool(
+    "push_repo",
+    description=(
+        "Push a cloned repository (repos/<repo>) to its GitHub origin over HTTPS, "
+        "using the server's GITHUB_TOKEN for authentication. Asks the user for "
+        "TAK/NIE confirmation before pushing. With branch='' pushes the current "
+        "branch; a branch name pushes that branch. Never force-pushes."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "repo": {
+                "type": "string",
+                "description": "Directory name under repos/, e.g. 'myproject'.",
+            },
+            "branch": {
+                "type": "string",
+                "description": "Branch to push; empty means the current branch.",
+            },
+        },
+        "required": ["repo"],
+    },
+    signature='push_repo(repo, branch="")',
+    prompt_description="push a cloned repo to GitHub (asks the user first)",
+    approval="push",
+    enabled=lambda ctx: bool(ctx.cfg.github_token),
+)
+async def _tool_push_repo(args: dict[str, Any], ctx: ToolContext) -> str:
+    if not ctx.cfg.github_token:
+        return "ERROR: GITHUB_TOKEN is not set — pushing is disabled."
+    repo = str(args.get("repo") or "").strip()
+    branch = str(args.get("branch") or "").strip()
+    if branch and (not BRANCH_RE.match(branch) or ".." in branch):
+        return f"ERROR: invalid branch name {branch!r}."
+    repo_path, error = _repo_or_error(ctx.workspace, repo)
+    if error or repo_path is None:
+        return error or "ERROR: unknown repo."
+    # The token travels via git's config-in-environment (GIT_CONFIG_*), never in
+    # argv — the approval text and job descriptions show the argv. The extra
+    # header is scoped to https://github.com only. Requires git >= 2.31.
+    basic = base64.b64encode(f"x-access-token:{ctx.cfg.github_token}".encode()).decode()
+    env = {
+        **GIT_ENV,
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}",
+    }
+    return await _run_heavy(
+        ["git", "push", "origin", branch or "HEAD"],
+        repo_path,
+        chat_id=ctx.chat_id,
+        description=f"git push {repo}" + (f" ({branch})" if branch else ""),
+        home=ctx.workspace,
+        timeout_s=ctx.cfg.build_timeout_s,
+        mem_mb=ctx.cfg.build_mem_mb,
+        output_limit=ctx.cfg.tool_result_limit,
+        env_extra=env,
+    )
+
+
+@tool(
+    "github_api",
+    description=(
+        "Call the GitHub REST API (https://api.github.com by default) with the "
+        "server's GITHUB_TOKEN. 'path' is an API path like '/repos/owner/repo' or "
+        "'/user'. GET runs directly; POST, PATCH, PUT and DELETE ask the user for "
+        "TAK/NIE confirmation first, with 'body' as the JSON payload."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "method": {
+                "type": "string",
+                "description": "HTTP method: GET, POST, PATCH, PUT or DELETE.",
+            },
+            "path": {
+                "type": "string",
+                "description": "API path starting with '/', e.g. '/repos/owner/repo'.",
+            },
+            "body": {
+                "type": "string",
+                "description": "JSON body for non-GET requests.",
+            },
+        },
+        "required": ["method", "path"],
+    },
+    signature='github_api(method, path, body="")',
+    prompt_description="GitHub REST API call (changes ask the user first)",
+    # Only state-changing requests are gated; GET reads run without asking.
+    # Invalid methods are left to the handler's validation (never confirmed).
+    approval=(
+        lambda name, args: (
+            "github"
+            if str(args.get("method") or "GET").strip().upper() in HTTP_METHODS
+            and str(args.get("method") or "GET").strip().upper() != "GET"
+            else None
+        )
+    ),
+    enabled=lambda ctx: bool(ctx.cfg.github_token),
+)
+async def _tool_github_api(args: dict[str, Any], ctx: ToolContext) -> str:
+    token = ctx.cfg.github_token
+    if not token:
+        return "ERROR: GITHUB_TOKEN is not set — the GitHub API tool is disabled."
+    method = str(args.get("method") or "GET").strip().upper()
+    if method not in HTTP_METHODS:
+        return f"ERROR: method must be one of {', '.join(HTTP_METHODS)}."
+    path = str(args.get("path") or "").strip()
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or ".." in path
+        or "://" in path
+        or any(ch.isspace() for ch in path)
+    ):
+        return "ERROR: path must be a GitHub API path like '/repos/owner/repo'."
+    body = str(args.get("body") or "").strip()
+    if method == "GET" and body:
+        return "ERROR: GET requests take no body."
+    url = f"{ctx.cfg.github_api_url.rstrip('/')}{path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "telegram-agent",
+    }
+    try:
+        async with _api_client() as client:
+            response = await client.request(
+                method, url, headers=headers, content=body.encode("utf-8") if body else None
+            )
+    except httpx.HTTPError as exc:
+        return f"ERROR: GitHub API request failed: {exc}"
+    return _truncate(f"HTTP {response.status_code}\n{response.text}", ctx.cfg.tool_result_limit)

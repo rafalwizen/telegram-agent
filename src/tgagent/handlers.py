@@ -469,7 +469,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         try:
             final = await _agent(context).handle_turn(
-                chat_id, user_text, image_paths=image_paths or None, on_progress=on_progress
+                chat_id,
+                user_text,
+                image_paths=image_paths or None,
+                on_progress=on_progress,
+                # Gated tools (push_repo, github_api changes, ...) send their own
+                # TAK/NIE keyboard through this and wait for the decision.
+                on_approval=lambda description: request_approval(message, context, description),
             )
         except AgentError as exc:
             await _edit_text(placeholder, f"⚠️ {exc}")

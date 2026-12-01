@@ -12,7 +12,7 @@ from .glm_client import GLMClient, GLMError, is_quota_error
 from .history import History
 from .prompts import SYSTEM_PROMPT
 from .splitter import est_tokens
-from .tool_registry import tool_specs
+from .tool_registry import ApprovalFn, tool_specs
 from .tools import ToolContext
 from .tools import dispatch as dispatch_tool
 from .vision import prepare_image
@@ -67,8 +67,13 @@ class Agent:
         user_text: str,
         image_paths: list[Path] | None = None,
         on_progress: ProgressFn | None = None,
+        on_approval: ApprovalFn | None = None,
     ) -> str:
-        """Process one user turn; returns the final answer text for Telegram."""
+        """Process one user turn; returns the final answer text for Telegram.
+
+        ``on_approval`` (description in, boolean out) is how gated tools ask
+        the user for TAK/NIE confirmation; without it gated tools are refused.
+        """
         self._history.append(chat_id, "user", user_text)
         messages = self._history.build_context(
             chat_id, SYSTEM_PROMPT, self._cfg.context_token_budget
@@ -98,7 +103,9 @@ class Agent:
                 answer = await self._glm.chat(
                     messages,
                     model=self._cfg.glm_model,
-                    tools=None if over_budget else tool_specs(),
+                    # Tools whose enabled predicate rejects this config (e.g. no
+                    # token) are not offered at all.
+                    tools=None if over_budget else tool_specs(ctx),
                 )
             except GLMError as exc:
                 logger.error("GLM chat failed: %s", exc)
@@ -149,7 +156,7 @@ class Agent:
                     summary = json.dumps(args, ensure_ascii=False)[:80]
                     if on_progress is not None:
                         await on_progress(iteration, name, summary)
-                    result = await dispatch_tool(name, args, ctx)
+                    result = await dispatch_tool(name, args, ctx, on_approval=on_approval)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
                 events.append(
                     {

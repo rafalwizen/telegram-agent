@@ -15,7 +15,9 @@ Runs entirely on a **GLM Coding Plan** (e.g. Lite) — the same subscription and
 - Single-user by design: only whitelisted Telegram user ids can talk to the bot
 - Persistent conversation history per chat (SQLite) with token-budget context trimming
 - Tool-calling agent: `list_files`, `read_file`, `write_file`, `extract_text`, `run_python`,
-  `clone_repo`, `git`, `run_build`
+  `clone_repo`, `git`, `run_build`, `push_repo`, `github_api`
+- GitHub integration: authenticated push and REST API calls, gated by TAK/NIE buttons
+  (a fine-grained PAT limited to the repos the bot may touch)
 - Images analyzed through the Anthropic-compatible endpoint of the Coding Plan
 - Conversation import/export: continue a Claude Code session inside Telegram (`/import`),
   back up or move a bot conversation anywhere (`/export`)
@@ -91,8 +93,9 @@ fails if it is stale for >10 min (watchdog for silent hangs).
 
 All settings come from environment variables (see `.env.example`): bot token, allowed
 user ids, GLM key/base URLs/model, agent limits (`MAX_TOOL_ITERS`,
-`CONTEXT_TOKEN_BUDGET`), sandbox limits (`PY_TIMEOUT`, `PY_MEM_MB`) and build limits
-(`BUILD_TIMEOUT`, `BUILD_MEM_MB`, `BUILD_ALLOWED_BINARIES`).
+`CONTEXT_TOKEN_BUDGET`), sandbox limits (`PY_TIMEOUT`, `PY_MEM_MB`), build limits
+(`BUILD_TIMEOUT`, `BUILD_MEM_MB`, `BUILD_ALLOWED_BINARIES`) and the GitHub token
+(`GITHUB_TOKEN` — empty disables `push_repo` and `github_api` entirely).
 Voice notes are not supported.
 
 ## Workspace layout
@@ -140,10 +143,17 @@ budget, the oldest turns are trimmed automatically (`build_context` keeps the ne
 - **Coding commands**: builds and git commands run through the same subprocess sandbox
   (argv only, never a shell string). `run_build` launches only executables from
   `BUILD_ALLOWED_BINARIES`; the `git` tool allows only local subcommands (status, diff,
-  commit, merge, …) and **cannot push** — pushing arrives with an explicit TAK/NIE
-  confirmation in a later phase. Clones are public HTTPS `github.com` URLs only.
+  commit, merge, …). `push_repo` and state-changing `github_api` calls always ask with
+  TAK/NIE buttons — the approval text shows the exact arguments. Clones are public
+  HTTPS `github.com` URLs only.
   One build runs at a time (`MAX_CONCURRENT_BUILDS`) behind a semaphore, and `/stop`
   kills the running build's process group.
+- **GitHub credentials**: a fine-grained PAT with Contents read/write on *only* the
+  repos the bot may push to (see `.env.example`). The token is never written into the
+  workspace, never appears in argv (it rides git's `GIT_CONFIG_*` env injection, scoped
+  to github.com), the API tool is host-pinned to `api.github.com`, and every tool result
+  is scrubbed of configured secret values (`secrets.redact_secrets`) before the model
+  or the chat sees it.
 - **Repo contents are data**: cloned code can contain prompt-injection attempts; the
   system prompt tells the agent to treat repo contents as data, and the tool allowlists
   (no shell, no arbitrary hosts, no push) bound the blast radius of a malicious repo.
@@ -162,10 +172,11 @@ src/tgagent/
 ├── glm_client.py    # GLM chat + vision (OpenAI/Anthropic-compatible endpoints)
 ├── agent.py         # tool-calling loop, vision routing
 ├── tools.py         # tool specs + dispatch
-├── tools_dev.py     # coding tools: clone_repo, git, run_build
+├── tools_dev.py     # coding tools: clone_repo, git, run_build, push_repo, github_api
 ├── tool_registry.py # single source of truth for registered tools
 ├── approvals.py     # TAK/NIE pending confirmations (one per chat, TTL)
 ├── jobs.py          # active-job registry backing /stop
+├── secrets.py       # redaction of configured secret values from tool results
 ├── conversation_io.py # /import + /export: Claude Code JSONL and JSON parsing
 ├── sandbox.py       # path confinement + run_python subprocess sandbox
 ├── extract.py       # PDF/DOCX/XLSX/CSV/TXT extraction

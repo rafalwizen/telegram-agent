@@ -237,3 +237,106 @@ def test_csv_env_rejects_garbage(monkeypatch):
     monkeypatch.setenv("X_BINARIES", " , ,")
     with pytest.raises(ConfigError):
         _csv_env("X_BINARIES", ("python",))
+
+
+# --- push_repo: approval gating and a real push to a bare origin ---
+
+
+PUSH_TOKEN = "ghp_test_token_123456"
+
+
+@pytest.fixture
+def ctx_push(make_cfg) -> ToolContext:
+    cfg = make_cfg(github_token=PUSH_TOKEN, build_timeout_s=6, build_mem_mb=256)
+    return ToolContext(chat_id=1, workspace=cfg.workspace_dir, cfg=cfg)
+
+
+async def _yes(description: str) -> bool:
+    return True
+
+
+async def _no(description: str) -> bool:
+    return False
+
+
+def _make_repo_with_origin(ctx: ToolContext, name: str) -> tuple[Path, Path]:
+    """Create repos/<name> with a commit, pushing to a bare origin sibling."""
+    bare = ctx.workspace / "origin.git"
+    subprocess.run([GIT, "init", "--bare", "-q", str(bare)], check=True)
+    repo = _make_repo(ctx, name)
+    subprocess.run([GIT, "remote", "add", "origin", str(bare)], cwd=repo, check=True)
+    (repo / "note.md").write_text("hello", encoding="utf-8")
+    subprocess.run([GIT, "add", "."], cwd=repo, check=True)
+    subprocess.run(
+        [GIT, "-c", "user.email=t@t.invalid", "-c", "user.name=t", "commit", "-q", "-m", "first"],
+        cwd=repo,
+        check=True,
+    )
+    return repo, bare
+
+
+def _bare_refs(bare: Path) -> str:
+    """Commit lines visible in the bare origin ('' when it has no commits)."""
+    out = subprocess.run(
+        [GIT, "-C", str(bare), "log", "--all", "--oneline"],
+        capture_output=True,
+        text=True,
+        check=False,  # an empty bare repo has no commits to walk yet
+    )
+    return out.stdout
+
+
+@needs_git
+async def test_push_repo_pushes_current_branch(ctx_push):
+    _repo, bare = _make_repo_with_origin(ctx_push, "r1")
+    result = await dispatch("push_repo", {"repo": "r1"}, ctx_push, on_approval=_yes)
+    assert "exit_code=0" in result, result
+    assert "first" in _bare_refs(bare)
+
+
+@needs_git
+async def test_push_repo_declined_pushes_nothing(ctx_push):
+    _repo, bare = _make_repo_with_origin(ctx_push, "r1")
+    result = await dispatch("push_repo", {"repo": "r1"}, ctx_push, on_approval=_no)
+    assert "did not approve" in result
+    assert _bare_refs(bare) == ""
+
+
+@needs_git
+async def test_push_repo_without_approval_channel_is_refused(ctx_push):
+    _make_repo_with_origin(ctx_push, "r1")
+    result = await dispatch("push_repo", {"repo": "r1"}, ctx_push)
+    assert "requires user confirmation" in result
+
+
+@needs_git
+async def test_push_repo_approval_text_hides_token(ctx_push):
+    _make_repo_with_origin(ctx_push, "r1")
+    descriptions: list[str] = []
+
+    async def approve(description: str) -> bool:
+        descriptions.append(description)
+        return True
+
+    await dispatch(
+        "push_repo", {"repo": "r1", "branch": "main"}, ctx_push, on_approval=approve
+    )
+    assert len(descriptions) == 1
+    assert "push_repo" in descriptions[0]
+    assert PUSH_TOKEN not in descriptions[0]
+
+
+async def test_push_repo_rejects_bad_branch(ctx_push):
+    _make_repo(ctx_push, "r1")
+    for branch in ("-f", "--force", "a..b", "feature x", "../evil"):
+        result = await dispatch(
+            "push_repo", {"repo": "r1", "branch": branch}, ctx_push, on_approval=_yes
+        )
+        assert result.startswith("ERROR:"), branch
+        assert "branch" in result
+
+
+async def test_push_repo_disabled_without_token(ctx):
+    _make_repo(ctx, "r1")  # ctx has no github_token
+    result = await dispatch("push_repo", {"repo": "r1"}, ctx, on_approval=_yes)
+    assert "not configured" in result
