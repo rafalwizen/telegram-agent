@@ -42,6 +42,8 @@ class Config:
         build_timeout_s: int = 600,
         build_mem_mb: int = 1024,
         build_allowed_binaries: tuple[str, ...] = DEFAULT_BUILD_BINARIES,
+        github_token: str = "",
+        github_api_url: str = "https://api.github.com",
     ) -> None:
         self.telegram_token = telegram_token
         self.allowed_ids = allowed_ids
@@ -65,6 +67,12 @@ class Config:
         self.build_timeout_s = build_timeout_s
         self.build_mem_mb = build_mem_mb
         self.build_allowed_binaries = build_allowed_binaries
+        self.github_token = github_token
+        self.github_api_url = github_api_url
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Non-empty secret values to redact from tool results and digests."""
+        return tuple(v for v in (self.telegram_token, self.glm_api_key, self.github_token) if v)
 
 
 def _require(name: str) -> str:
@@ -153,5 +161,9 @@ def load_config() -> Config:
         build_timeout_s=_int_env("BUILD_TIMEOUT", 600),
         build_mem_mb=_int_env("BUILD_MEM_MB", 1024),
         build_allowed_binaries=_csv_env("BUILD_ALLOWED_BINARIES", DEFAULT_BUILD_BINARIES),
+        github_token=os.environ.get("GITHUB_TOKEN", "").strip(),
+        github_api_url=(
+            os.environ.get("GITHUB_API_URL", "").strip() or "https://api.github.com"
+        ),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
     )
