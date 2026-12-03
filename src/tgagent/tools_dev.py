@@ -67,8 +67,14 @@ REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]{0,63}$")
 # no "..", at most 200 chars; slashes allowed (feature/x).
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/\-]{0,199}$")
 
-# HTTP methods the github_api tool accepts.
+# HTTP methods the github_api and vercel_api tools accept.
 HTTP_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
+
+# Polling cadence for vercel_wait (seconds between status checks).
+VERCEL_POLL_INTERVAL_S = 5.0
+
+# Terminal deployment states in Vercel's API (anything else means in progress).
+VERCEL_DONE_STATES = ("READY", "ERROR", "CANCELED", "DELETED")
 
 
 def wire_dev_tools(jobs: JobRegistry | None, max_concurrent_builds: int) -> None:
@@ -97,6 +103,35 @@ def _truncate(text: str, limit: int) -> str:
 def _api_client() -> httpx.AsyncClient:
     """HTTP client for the pinned API hosts (tests swap in MockTransport)."""
     return httpx.AsyncClient(timeout=httpx.Timeout(60.0))
+
+
+def _api_path_error(path: str) -> str | None:
+    """Shared API-path validation for the host-pinned REST tools."""
+    if (
+        not path.startswith("/")
+        or path.startswith("//")
+        or ".." in path
+        or "://" in path
+        or any(ch.isspace() for ch in path)
+    ):
+        return "ERROR: path must be an API path like '/v10/projects' or '/repos/owner/repo'."
+    return None
+
+
+def _approval_gate(*, allow: tuple[str, ...], category: str):
+    """Per-call approval category: state-changing methods only, valid methods only.
+
+    Invalid methods fall through to the handler's own validation instead of
+    being confirmation-gated.
+    """
+
+    def decide(name: str, args: dict[str, Any]) -> str | None:
+        method = str(args.get("method") or "GET").strip().upper()
+        if method in allow and method != "GET":
+            return category
+        return None
+
+    return decide
 
 
 def _check_name(name: str) -> str | None:
@@ -443,15 +478,7 @@ async def _tool_push_repo(args: dict[str, Any], ctx: ToolContext) -> str:
     signature='github_api(method, path, body="")',
     prompt_description="GitHub REST API call (changes ask the user first)",
     # Only state-changing requests are gated; GET reads run without asking.
-    # Invalid methods are left to the handler's validation (never confirmed).
-    approval=(
-        lambda name, args: (
-            "github"
-            if str(args.get("method") or "GET").strip().upper() in HTTP_METHODS
-            and str(args.get("method") or "GET").strip().upper() != "GET"
-            else None
-        )
-    ),
+    approval=_approval_gate(allow=HTTP_METHODS, category="github"),
     enabled=lambda ctx: bool(ctx.cfg.github_token),
 )
 async def _tool_github_api(args: dict[str, Any], ctx: ToolContext) -> str:
@@ -462,14 +489,8 @@ async def _tool_github_api(args: dict[str, Any], ctx: ToolContext) -> str:
     if method not in HTTP_METHODS:
         return f"ERROR: method must be one of {', '.join(HTTP_METHODS)}."
     path = str(args.get("path") or "").strip()
-    if (
-        not path.startswith("/")
-        or path.startswith("//")
-        or ".." in path
-        or "://" in path
-        or any(ch.isspace() for ch in path)
-    ):
-        return "ERROR: path must be a GitHub API path like '/repos/owner/repo'."
+    if error := _api_path_error(path):
+        return error
     body = str(args.get("body") or "").strip()
     if method == "GET" and body:
         return "ERROR: GET requests take no body."
@@ -488,3 +509,142 @@ async def _tool_github_api(args: dict[str, Any], ctx: ToolContext) -> str:
     except httpx.HTTPError as exc:
         return f"ERROR: GitHub API request failed: {exc}"
     return _truncate(f"HTTP {response.status_code}\n{response.text}", ctx.cfg.tool_result_limit)
+
+
+@tool(
+    "vercel_api",
+    description=(
+        "Call the Vercel REST API (https://api.vercel.com by default) with the "
+        "server's VERCEL_TOKEN, scoped to the configured team when set. 'path' is "
+        "an API path like '/v10/projects' or '/v13/deployments'; 'body' is the JSON "
+        "payload for non-GET requests. GET runs directly; POST, PATCH, PUT and "
+        "DELETE ask the user for TAK/NIE confirmation first."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "method": {
+                "type": "string",
+                "description": "HTTP method: GET, POST, PATCH, PUT or DELETE.",
+            },
+            "path": {
+                "type": "string",
+                "description": "API path starting with '/', e.g. '/v10/projects'.",
+            },
+            "body": {
+                "type": "string",
+                "description": "JSON body for non-GET requests.",
+            },
+        },
+        "required": ["method", "path"],
+    },
+    signature='vercel_api(method, path, body="")',
+    prompt_description="Vercel REST API call (changes ask the user first)",
+    # Only state-changing requests are gated; GET reads run without asking.
+    approval=_approval_gate(allow=HTTP_METHODS, category="vercel"),
+    enabled=lambda ctx: bool(ctx.cfg.vercel_token),
+)
+async def _tool_vercel_api(args: dict[str, Any], ctx: ToolContext) -> str:
+    token = ctx.cfg.vercel_token
+    if not token:
+        return "ERROR: VERCEL_TOKEN is not set — the Vercel API tool is disabled."
+    method = str(args.get("method") or "GET").strip().upper()
+    if method not in HTTP_METHODS:
+        return f"ERROR: method must be one of {', '.join(HTTP_METHODS)}."
+    path = str(args.get("path") or "").strip()
+    if error := _api_path_error(path):
+        return error
+    body = str(args.get("body") or "").strip()
+    if method == "GET" and body:
+        return "ERROR: GET requests take no body."
+    # teamId rides as a query parameter, scoped to the configured team only.
+    params = {"teamId": ctx.cfg.vercel_team_id} if ctx.cfg.vercel_team_id else None
+    url = f"{ctx.cfg.vercel_api_url.rstrip('/')}{path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "telegram-agent",
+    }
+    try:
+        async with _api_client() as client:
+            response = await client.request(
+                method,
+                url,
+                headers=headers,
+                params=params,
+                content=body.encode("utf-8") if body else None,
+            )
+    except httpx.HTTPError as exc:
+        return f"ERROR: Vercel API request failed: {exc}"
+    return _truncate(f"HTTP {response.status_code}\n{response.text}", ctx.cfg.tool_result_limit)
+
+
+@tool(
+    "vercel_wait",
+    description=(
+        "Wait for a Vercel deployment to finish building: polls its status every "
+        "few seconds until READY, ERROR or CANCELED, or until timeout_s passes "
+        "(max 900). Returns the final state and the deployment URL."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "deployment_id": {
+                "type": "string",
+                "description": "Deployment id returned by POST /v13/deployments.",
+            },
+            "timeout_s": {
+                "type": "integer",
+                "description": "How long to wait, in seconds (default 300, max 900).",
+            },
+        },
+        "required": ["deployment_id"],
+    },
+    signature='vercel_wait(deployment_id, timeout_s=300)',
+    prompt_description="wait for a Vercel deployment to become READY",
+    enabled=lambda ctx: bool(ctx.cfg.vercel_token),
+)
+async def _tool_vercel_wait(args: dict[str, Any], ctx: ToolContext) -> str:
+    token = ctx.cfg.vercel_token
+    if not token:
+        return "ERROR: VERCEL_TOKEN is not set — the Vercel API tool is disabled."
+    deployment_id = str(args.get("deployment_id") or "").strip()
+    if (
+        not deployment_id
+        or ".." in deployment_id
+        or "/" in deployment_id
+        or any(ch.isspace() for ch in deployment_id)
+    ):
+        return "ERROR: deployment_id must be a Vercel deployment id."
+    try:
+        timeout_s = int(args.get("timeout_s") or 300)
+    except (TypeError, ValueError):
+        timeout_s = 300
+    timeout_s = max(1, min(timeout_s, 900))
+    url = f"{ctx.cfg.vercel_api_url.rstrip('/')}/v13/deployments/{deployment_id}"
+    headers = {"Authorization": f"Bearer {token}", "User-Agent": "telegram-agent"}
+    params = {"teamId": ctx.cfg.vercel_team_id} if ctx.cfg.vercel_team_id else None
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while True:
+        try:
+            async with _api_client() as client:
+                response = await client.get(url, headers=headers, params=params)
+        except httpx.HTTPError as exc:
+            return f"ERROR: Vercel API request failed: {exc}"
+        if response.status_code != 200:
+            return _truncate(f"HTTP {response.status_code}\n{response.text}", 500)
+        try:
+            state = str(response.json().get("readyState", "")).upper()
+        except ValueError:
+            return "ERROR: Vercel API returned non-JSON output."
+        if state in VERCEL_DONE_STATES:
+            target = str(response.json().get("url") or response.json().get("alias") or "")
+            message = f"Deployment is {state}."
+            if target:
+                message += f" URL: https://{target}"
+            return message
+        if asyncio.get_running_loop().time() >= deadline:
+            return (
+                f"ERROR: deployment still {state or 'UNKNOWN'} after {timeout_s}s — "
+                "check the Vercel dashboard."
+            )
+        await asyncio.sleep(VERCEL_POLL_INTERVAL_S)

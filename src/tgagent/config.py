@@ -44,6 +44,9 @@ class Config:
         build_allowed_binaries: tuple[str, ...] = DEFAULT_BUILD_BINARIES,
         github_token: str = "",
         github_api_url: str = "https://api.github.com",
+        vercel_token: str = "",
+        vercel_api_url: str = "https://api.vercel.com",
+        vercel_team_id: str = "",
     ) -> None:
         self.telegram_token = telegram_token
         self.allowed_ids = allowed_ids
@@ -69,10 +72,22 @@ class Config:
         self.build_allowed_binaries = build_allowed_binaries
         self.github_token = github_token
         self.github_api_url = github_api_url
+        self.vercel_token = vercel_token
+        self.vercel_api_url = vercel_api_url
+        self.vercel_team_id = vercel_team_id
 
     def secret_values(self) -> tuple[str, ...]:
         """Non-empty secret values to redact from tool results and digests."""
-        return tuple(v for v in (self.telegram_token, self.glm_api_key, self.github_token) if v)
+        return tuple(
+            v
+            for v in (
+                self.telegram_token,
+                self.glm_api_key,
+                self.github_token,
+                self.vercel_token,
+            )
+            if v
+        )
 
 
 def _require(name: str) -> str:
@@ -165,5 +180,10 @@ def load_config() -> Config:
         github_api_url=(
             os.environ.get("GITHUB_API_URL", "").strip() or "https://api.github.com"
         ),
+        vercel_token=os.environ.get("VERCEL_TOKEN", "").strip(),
+        vercel_api_url=(
+            os.environ.get("VERCEL_API_URL", "").strip() or "https://api.vercel.com"
+        ),
+        vercel_team_id=os.environ.get("VERCEL_TEAM_ID", "").strip(),
         log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper(),
     )
