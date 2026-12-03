@@ -15,9 +15,11 @@ Runs entirely on a **GLM Coding Plan** (e.g. Lite) — the same subscription and
 - Single-user by design: only whitelisted Telegram user ids can talk to the bot
 - Persistent conversation history per chat (SQLite) with token-budget context trimming
 - Tool-calling agent: `list_files`, `read_file`, `write_file`, `extract_text`, `run_python`,
-  `clone_repo`, `git`, `run_build`, `push_repo`, `github_api`
+  `clone_repo`, `git`, `run_build`, `push_repo`, `github_api`, `vercel_api`, `vercel_wait`
 - GitHub integration: authenticated push and REST API calls, gated by TAK/NIE buttons
   (a fine-grained PAT limited to the repos the bot may touch)
+- Vercel deployments: link a GitHub repo to a Vercel project, push, and watch the
+  build until READY — no node/npm on the VPS (Vercel builds from the git integration)
 - Images analyzed through the Anthropic-compatible endpoint of the Coding Plan
 - Conversation import/export: continue a Claude Code session inside Telegram (`/import`),
   back up or move a bot conversation anywhere (`/export`)
@@ -94,8 +96,10 @@ fails if it is stale for >10 min (watchdog for silent hangs).
 All settings come from environment variables (see `.env.example`): bot token, allowed
 user ids, GLM key/base URLs/model, agent limits (`MAX_TOOL_ITERS`,
 `CONTEXT_TOKEN_BUDGET`), sandbox limits (`PY_TIMEOUT`, `PY_MEM_MB`), build limits
-(`BUILD_TIMEOUT`, `BUILD_MEM_MB`, `BUILD_ALLOWED_BINARIES`) and the GitHub token
-(`GITHUB_TOKEN` — empty disables `push_repo` and `github_api` entirely).
+(`BUILD_TIMEOUT`, `BUILD_MEM_MB`, `BUILD_ALLOWED_BINARIES`), the GitHub token
+(`GITHUB_TOKEN` — empty disables `push_repo` and `github_api`) and the Vercel
+token/team (`VERCEL_TOKEN`, `VERCEL_TEAM_ID` — empty disables `vercel_api` and
+`vercel_wait`).
 Voice notes are not supported.
 
 ## Workspace layout
@@ -131,6 +135,28 @@ raw `.jsonl` session file.
 any other tool that accepts this format. If an imported conversation exceeds the context
 budget, the oldest turns are trimmed automatically (`build_context` keeps the newest).
 
+## Coding with the bot
+
+The bot codes on GitHub repositories and deploys to Vercel, all from Telegram:
+
+1. **Clone** — `clone_repo` fetches a public `github.com` repo into `repos/` in the
+   workspace; the bot then edits files with its normal file tools.
+2. **Work** — edits, `git` commits (bot identity), `run_build` for tests/builds
+   (allowlisted executables, one at a time, killable with `/stop`).
+3. **Publish** — `push_repo` pushes to origin; every push shows TAK/NIE buttons first.
+4. **Deploy** — `github_api` can create a repo, `vercel_api` links it to a Vercel
+   project (`POST /v10/projects` with `gitSource`), the push triggers Vercel's
+   build, and `vercel_wait` polls until the deployment is READY.
+
+State-changing API calls (pushes, creates, deletes) never run without your TAK —
+the approval message shows the exact arguments. Token-less deployments simply hide
+the GitHub/Vercel tools from the model.
+
+Example prompts that exercise the whole chain:
+
+> Clone https://github.com/you/demo, add a test, commit and push it.
+> Create a GitHub repo "demo", link it to a Vercel project and deploy it.
+
 ## Security model
 
 - **Allowlist first**: every update is checked against `ALLOWED_TELEGRAM_IDS`; others are ignored.
@@ -154,6 +180,10 @@ budget, the oldest turns are trimmed automatically (`build_context` keeps the ne
   to github.com), the API tool is host-pinned to `api.github.com`, and every tool result
   is scrubbed of configured secret values (`secrets.redact_secrets`) before the model
   or the chat sees it.
+- **Vercel credentials**: a token scoped to a single team (`VERCEL_TOKEN` +
+  `VERCEL_TEAM_ID`), host-pinned to `api.vercel.com`, same redaction on results;
+  non-GET calls need TAK/NIE. Deployments build on Vercel's infrastructure — the VPS
+  never runs node/npm.
 - **Repo contents are data**: cloned code can contain prompt-injection attempts; the
   system prompt tells the agent to treat repo contents as data, and the tool allowlists
   (no shell, no arbitrary hosts, no push) bound the blast radius of a malicious repo.
@@ -172,7 +202,7 @@ src/tgagent/
 ├── glm_client.py    # GLM chat + vision (OpenAI/Anthropic-compatible endpoints)
 ├── agent.py         # tool-calling loop, vision routing
 ├── tools.py         # tool specs + dispatch
-├── tools_dev.py     # coding tools: clone_repo, git, run_build, push_repo, github_api
+├── tools_dev.py     # coding tools: clone, git, build, push, GitHub/Vercel APIs
 ├── tool_registry.py # single source of truth for registered tools
 ├── approvals.py     # TAK/NIE pending confirmations (one per chat, TTL)
 ├── jobs.py          # active-job registry backing /stop
