@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -365,3 +367,124 @@ async def test_disabled_gated_tools_not_offered(tmp_path: Path, make_cfg):
     assert "github_api" not in names
     assert "push_repo" not in names
     assert "write_file" in names  # ungated tools are unaffected
+
+
+# --- end to end: commit -> push (TAK) -> deploy (TAK) -> wait READY ---
+
+_VC_TOKEN = "vercel_tok_1234567890"
+_GIT_BINARY = shutil.which("git")
+
+needs_git = pytest.mark.skipif(_GIT_BINARY is None, reason="git binary not available")
+
+
+def _mock_vercel(monkeypatch, handler) -> list[httpx.Request]:
+    seen: list[httpx.Request] = []
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(
+        tools_dev,
+        "_api_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(recording), timeout=5.0),
+    )
+    return seen
+
+
+@needs_git
+async def test_e2e_commit_push_deploy_flow(tmp_path: Path, make_cfg, monkeypatch):
+    """One agent turn: edit, commit, TAK-push, TAK-deploy, wait for READY."""
+    # A bare origin the push can land in, standing in for GitHub.
+    bare = tmp_path / "origin.git"
+    subprocess.run([_GIT_BINARY, "init", "--bare", "-q", str(bare)], check=True)
+
+    cfg = make_cfg(github_token=_GH_TOKEN, vercel_token=_VC_TOKEN, max_tool_iters=8)
+    repo_dir = cfg.workspace_dir / "repos" / "demo"
+    subprocess.run([_GIT_BINARY, "clone", "-q", str(bare), str(repo_dir)], check=True)
+    # The clone has no commits yet (bare repo is empty): give it a root commit
+    # so push_repo has a HEAD to push.
+    (repo_dir / ".gitkeep").write_text("", encoding="utf-8")
+    subprocess.run([_GIT_BINARY, "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(
+        [_GIT_BINARY, "-c", "user.email=t@t.invalid", "-c", "user.name=t", "commit", "-q",
+         "-m", "root"],
+        cwd=repo_dir,
+        check=True,
+    )
+
+    # Vercel API: project link (POST), then a READY deployment (GET from vercel_wait).
+    seen = _mock_vercel(
+        monkeypatch,
+        lambda request: (
+            httpx.Response(200, json={"readyState": "READY", "url": "demo.vercel.app"})
+            if request.method == "GET"
+            else httpx.Response(201, json={"id": "dpl_1"})
+        ),
+    )
+    monkeypatch.setattr(tools_dev, "VERCEL_POLL_INTERVAL_S", 0.01)
+
+    fake = FakeGLM(
+        [
+            _message(
+                tool_calls=[
+                    _tool_call(
+                        "c1",
+                        "git",
+                        {"repo": "demo", "args": 'commit --allow-empty -m "add site" -q'},
+                    )
+                ]
+            ),
+            _message(tool_calls=[_tool_call("c2", "push_repo", {"repo": "demo", "branch": ""})]),
+            _message(
+                tool_calls=[
+                    _tool_call(
+                        "c3",
+                        "vercel_api",
+                        {
+                            "method": "POST",
+                            "path": "/v10/projects",
+                            "body": '{"name": "demo"}',
+                        },
+                    )
+                ]
+            ),
+            _message(
+                tool_calls=[_tool_call("c4", "vercel_wait", {"deployment_id": "dpl_1"})]
+            ),
+            _message(content="Deployed at https://demo.vercel.app"),
+        ]
+    )
+    decisions: list[str] = []
+
+    async def approve_everything(description: str) -> bool:
+        decisions.append(description)
+        return True
+
+    history = History(tmp_path / "bot.db")
+    agent = Agent(cfg, fake, history)
+    try:
+        out = await agent.handle_turn(
+            1, "commit, push and deploy demo", on_approval=approve_everything
+        )
+    finally:
+        history.close()
+
+    assert out == "Deployed at https://demo.vercel.app"
+    # Two confirmations: the push and the Vercel project link.
+    assert len(decisions) == 2
+    assert "push_repo" in decisions[0]
+    assert "vercel_api" in decisions[1]
+    # The push really landed in the bare origin.
+    refs = subprocess.run(
+        [_GIT_BINARY, "-C", str(bare), "log", "--all", "--oneline"],
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "root" in refs
+    # The Vercel calls hit the mocked API: project link + deployment wait.
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/v10/projects"
+    assert any(r.method == "GET" and r.url.path == "/v13/deployments/dpl_1" for r in seen)
+    # Neither token leaked into any approval text.
+    assert all(_GH_TOKEN not in d and _VC_TOKEN not in d for d in decisions)

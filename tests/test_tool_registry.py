@@ -276,6 +276,62 @@ GOLDEN_SPECS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "vercel_api",
+            "description": (
+                "Call the Vercel REST API (https://api.vercel.com by default) with the "
+                "server's VERCEL_TOKEN, scoped to the configured team when set. 'path' is "
+                "an API path like '/v10/projects' or '/v13/deployments'; 'body' is the JSON "
+                "payload for non-GET requests. GET runs directly; POST, PATCH, PUT and "
+                "DELETE ask the user for TAK/NIE confirmation first."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method: GET, POST, PATCH, PUT or DELETE.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "API path starting with '/', e.g. '/v10/projects'.",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "JSON body for non-GET requests.",
+                    },
+                },
+                "required": ["method", "path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vercel_wait",
+            "description": (
+                "Wait for a Vercel deployment to finish building: polls its status every "
+                "few seconds until READY, ERROR or CANCELED, or until timeout_s passes "
+                "(max 900). Returns the final state and the deployment URL."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "deployment_id": {
+                        "type": "string",
+                        "description": "Deployment id returned by POST /v13/deployments.",
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "How long to wait, in seconds (default 300, max 900).",
+                    },
+                },
+                "required": ["deployment_id"],
+            },
+        },
+    },
 ]
 
 GOLDEN_TOOLS_BLOCK = """TOOLS
@@ -288,7 +344,9 @@ GOLDEN_TOOLS_BLOCK = """TOOLS
 - git(repo, args) — run an allowed git subcommand in a cloned repo
 - run_build(repo, command, timeout_s=600) — run an allowed build/test command in a cloned repo
 - push_repo(repo, branch="") — push a cloned repo to GitHub (asks the user first)
-- github_api(method, path, body="") — GitHub REST API call (changes ask the user first)"""
+- github_api(method, path, body="") — GitHub REST API call (changes ask the user first)
+- vercel_api(method, path, body="") — Vercel REST API call (changes ask the user first)
+- vercel_wait(deployment_id, timeout_s=300) — wait for a Vercel deployment to become READY"""
 
 
 def test_specs_match_previous_snapshot():
@@ -317,6 +375,8 @@ def test_registered_names():
         "run_build",
         "push_repo",
         "github_api",
+        "vercel_api",
+        "vercel_wait",
     ]
 
 
@@ -341,3 +401,10 @@ def test_gated_tools_declare_approval_and_enabled():
         REGISTRY["github_api"].approval("github_api", {"method": "POST", "path": "/user/repos"})
         == "github"
     )
+    # Same contract for the Vercel tools; vercel_wait is a read-only poller.
+    assert REGISTRY["vercel_api"].approval("vercel_api", {"method": "GET", "path": "/v10"}) is None
+    assert REGISTRY["vercel_api"].approval("vercel_api", {"method": "POST", "path": "/v10"}) == (
+        "vercel"
+    )
+    assert REGISTRY["vercel_wait"].approval is None
+    assert REGISTRY["vercel_wait"].enabled is not None
