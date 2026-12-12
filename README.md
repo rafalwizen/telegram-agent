@@ -148,9 +148,11 @@ The bot codes on GitHub repositories and deploys to Vercel, all from Telegram:
    project (`POST /v10/projects` with `gitSource`), the push triggers Vercel's
    build, and `vercel_wait` polls until the deployment is READY.
 
-State-changing API calls (pushes, creates, deletes) never run without your TAK —
-the approval message shows the exact arguments. Token-less deployments simply hide
-the GitHub/Vercel tools from the model.
+State-changing API calls (pushes, creates, deletes) never run without your TAK — the
+message asks in plain words ("Pushnąć bieżącą gałąź…?") and the SZCZEGÓŁY button reveals
+the exact arguments. Confirmations wait up to `APPROVAL_TIMEOUT_S` (default 1 h), and
+when one expires you can simply tell the bot to repeat the action. Token-less deployments
+simply hide the GitHub/Vercel tools from the model.
 
 Example prompts that exercise the whole chain:
 
