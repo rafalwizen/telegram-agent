@@ -23,6 +23,8 @@ Runs entirely on a **GLM Coding Plan** (e.g. Lite) — the same subscription and
 - Images analyzed through the Anthropic-compatible endpoint of the Coding Plan
 - Conversation import/export: continue a Claude Code session inside Telegram (`/import`),
   back up or move a bot conversation anywhere (`/export`)
+- `/usage` — GLM Coding Plan 5-hour window and 7/30-day stats straight from Z.ai's
+  monitor endpoints (the query itself does not consume the window)
 - Sandboxed script execution: `python -I`, whitelisted environment (no API keys),
   CPU/RAM/file-size rlimits, wall-clock timeout, own process group
 - Docker deployment: non-root container, mem/cpu caps, healthcheck, auto-restart
@@ -216,6 +218,7 @@ src/tgagent/
 ├── vision.py        # image → base64 data URL with downscaling
 ├── history.py       # SQLite history + context building
 ├── splitter.py      # 4096-char message splitting
+├── usage.py         # /usage: Z.ai monitor endpoints (5h window, 7/30 days)
 └── prompts.py       # system prompt
 ```
 
