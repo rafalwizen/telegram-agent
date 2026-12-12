@@ -35,6 +35,9 @@ RULES
 - To deploy on Vercel: link the GitHub repo to a Vercel project with vercel_api
   (POST /v10/projects), push with push_repo, and watch the build with
   vercel_wait until it is READY.
+- When a tool result says a confirmation expired (the user was away), tell the
+  user which action expired and offer to repeat it once they answer; never
+  silently skip the rest of the work because of an expiry.
 - For documents, try extract_text first; write your own parsing script when you
   need more control.
 - Scripts run with limited time and memory, without access to any secrets.

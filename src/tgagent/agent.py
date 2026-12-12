@@ -71,8 +71,9 @@ class Agent:
     ) -> str:
         """Process one user turn; returns the final answer text for Telegram.
 
-        ``on_approval`` (description in, boolean out) is how gated tools ask
-        the user for TAK/NIE confirmation; without it gated tools are refused.
+        ``on_approval`` ((question, details) in, True/False/None out) is how
+        gated tools ask the user for TAK/NIE confirmation; without it gated
+        tools are refused.
         """
         self._history.append(chat_id, "user", user_text)
         messages = self._history.build_context(

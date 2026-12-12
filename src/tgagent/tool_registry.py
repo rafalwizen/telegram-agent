@@ -27,8 +27,9 @@ class ToolContext:
 
 ToolHandler = Callable[[dict[str, Any], ToolContext], Awaitable[str]]
 
-# Callback that asks the user (TAK/NIE) whether an operation may run.
-ApprovalFn = Callable[[str], Awaitable[bool]]
+# Callback that asks the user (TAK/NIE) whether an operation may run:
+# (question, details) in; True (yes) / False (no) / None (no answer in time) out.
+ApprovalFn = Callable[[str, str], Awaitable[bool | None]]
 
 # Static approval category ("push" | "github" | ...), or a per-call callable
 # that inspects (tool name, args) and returns the category or None to allow.
@@ -37,16 +38,54 @@ ApprovalCategory = str | Callable[[str, dict[str, Any]], str | None]
 _APPROVAL_LABELS = {
     "push": "Git push",
     "github": "GitHub API call",
+    "vercel": "Vercel API call",
+}
+
+# Polish verbs for the approval question, keyed by HTTP method.
+_METHOD_VERBS_PL = {
+    "POST": "utworzyć",
+    "PATCH": "zmienić",
+    "PUT": "ustawić",
+    "DELETE": "usunąć",
 }
 
 
-def _approval_text(name: str, args: dict[str, Any], category: str) -> str:
-    """Human-readable description shown on the TAK/NIE buttons."""
+def _body_name(args: dict[str, Any]) -> str:
+    """The 'name' field of a JSON body, when present (e.g. a new repo/project)."""
+    try:
+        body = json.loads(args.get("body") or "")
+    except ValueError:
+        return ""
+    if isinstance(body, dict) and isinstance(body.get("name"), str):
+        return body["name"]
+    return ""
+
+
+def _approval_question(name: str, args: dict[str, Any], category: str) -> str:
+    """A short, human-readable Polish question shown above the TAK/NIE buttons."""
+    if name == "push_repo":
+        repo = str(args.get("repo") or "?")
+        branch = str(args.get("branch") or "")
+        target = f"gałąź '{branch}'" if branch else "bieżącą gałąź"
+        return f"Pushnąć {target} z repo '{repo}' na GitHub?"
+    if name in ("github_api", "vercel_api"):
+        host = "GitHub" if name == "github_api" else "Vercel"
+        method = str(args.get("method") or "GET").strip().upper()
+        path = str(args.get("path") or "?")
+        verb = _METHOD_VERBS_PL.get(method, "wykonać")
+        named = _body_name(args)
+        what = f" '{named}'" if named else ""
+        return f"{host}: {verb}{what} {path}?"
     label = _APPROVAL_LABELS.get(category, category)
+    return f"{label}: wykonać?"
+
+
+def _approval_details(name: str, args: dict[str, Any]) -> str:
+    """The raw arguments, shown behind the SZCZEGÓŁY button."""
     payload = json.dumps(args, ensure_ascii=False, sort_keys=True)
     if len(payload) > 400:
         payload = payload[:400] + "..."
-    return f"{label}: {name}({payload})"
+    return f"{name}({payload})"
 
 
 @dataclass
@@ -130,9 +169,10 @@ async def dispatch(
 ) -> str:
     """Run a tool by name; failures come back as 'ERROR: ...' strings, never as exceptions.
 
-    Gated tools ask the user first via ``on_approval`` (a description in, a
-    boolean out); without an approval channel a gated tool is refused. Every
-    result is scrubbed of configured secret values before it returns.
+    Gated tools ask the user first via ``on_approval`` (a question and its raw
+    details in, a decision out); without an approval channel a gated tool is
+    refused. Every result is scrubbed of configured secret values before it
+    returns.
     """
     try:
         tdef = REGISTRY.get(name)
@@ -144,7 +184,15 @@ async def dispatch(
         if category is not None:
             if on_approval is None:
                 return f"ERROR: {name} requires user confirmation, which is unavailable here."
-            if not await on_approval(_approval_text(name, args, category)):
+            decision = await on_approval(
+                _approval_question(name, args, category), _approval_details(name, args)
+            )
+            if decision is None:
+                return (
+                    "ERROR: the confirmation expired before the user answered. Tell the "
+                    "user which action expired and offer to repeat it when they are back."
+                )
+            if decision is False:
                 return "ERROR: the user did not approve this operation."
         result = await tdef.handler(args, ctx)
         return redact_secrets(result, ctx.cfg.secret_values())

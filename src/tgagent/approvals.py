@@ -6,13 +6,14 @@ import asyncio
 
 
 class Approval:
-    """One pending confirmation for a chat: a description plus its result future."""
+    """One pending confirmation for a chat: a question, its raw details, and the result future."""
 
-    __slots__ = ("chat_id", "description", "future")
+    __slots__ = ("chat_id", "description", "details", "future")
 
-    def __init__(self, chat_id: int, description: str) -> None:
+    def __init__(self, chat_id: int, description: str, details: str = "") -> None:
         self.chat_id = chat_id
         self.description = description
+        self.details = details
         self.future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
 
@@ -20,8 +21,8 @@ class ApprovalBook:
     """Tracks the single pending approval per chat.
 
     A new request in the same chat denies (resolves False) the previous one, so a
-    stale confirmation can never approve a newer, different action. Timeouts and
-    denials are indistinguishable to the caller: both are False.
+    stale confirmation can never approve a newer, different action. ``wait``
+    answers True (approved), False (denied or replaced) or None (expired).
     """
 
     def __init__(self, timeout_s: float = 120.0) -> None:
@@ -32,12 +33,12 @@ class ApprovalBook:
         """The approval currently waiting for a decision in this chat, if any."""
         return self._pending.get(chat_id)
 
-    def request(self, chat_id: int, description: str) -> asyncio.Future[bool]:
+    def request(self, chat_id: int, description: str, details: str = "") -> asyncio.Future[bool]:
         """Register a new approval request; any previous one is denied."""
         old = self._pending.pop(chat_id, None)
         if old is not None and not old.future.done():
             old.future.set_result(False)
-        approval = Approval(chat_id, description)
+        approval = Approval(chat_id, description, details)
         self._pending[chat_id] = approval
         return approval.future
 
@@ -49,12 +50,12 @@ class ApprovalBook:
         approval.future.set_result(approved)
         return True
 
-    async def wait(self, chat_id: int, description: str) -> bool:
-        """Request a decision and await it; a timeout counts as denial."""
-        future = self.request(chat_id, description)
+    async def wait(self, chat_id: int, description: str, details: str = "") -> bool | None:
+        """Request a decision and await it; None means it expired unanswered."""
+        future = self.request(chat_id, description, details)
         try:
             return await asyncio.wait_for(future, self._timeout_s)
         except TimeoutError:
             # wait_for cancelled the future; drop the book entry too.
             self._pending.pop(chat_id, None)
-            return False
+            return None

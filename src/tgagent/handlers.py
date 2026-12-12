@@ -102,17 +102,24 @@ def is_allowed(update: Update, allowed_ids: frozenset[int]) -> bool:
     return user is not None and user.id in allowed_ids
 
 
-async def _edit_text(message: Message, text: str) -> None:
-    """Edit a message, tolerating 'message is not modified' and rate limits."""
+async def _edit_text(
+    message: Message, text: str, reply_markup: InlineKeyboardMarkup | None = None
+) -> None:
+    """Edit a message, tolerating 'message is not modified' and rate limits.
+
+    ``reply_markup`` omitted (None) keeps the existing keyboard; pass an empty
+    markup to clear the buttons.
+    """
+    kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     try:
-        await message.edit_text(text)
+        await message.edit_text(text, **kwargs)
     except telegram.error.BadRequest as exc:
         if "not modified" not in str(exc).lower():
             logger.warning("edit_text failed: %s", exc)
     except telegram.error.RetryAfter as exc:
         await asyncio.sleep(exc.retry_after + 0.5)
         try:
-            await message.edit_text(text)
+            await message.edit_text(text, **kwargs)
         except telegram.error.TelegramError as retry_exc:
             logger.warning("edit_text retry failed: %s", retry_exc)
 
@@ -132,32 +139,44 @@ async def _reply_safe(message: Message, text: str) -> None:
             await asyncio.sleep(2.0)
 
 
-async def request_approval(
-    message: Message, context: ContextTypes.DEFAULT_TYPE, description: str
-) -> bool:
-    """Send a TAK/NIE inline keyboard and await the decision (timeout = no)."""
-    cfg = _config(context)
-    book = _approvals(context)
-    keyboard = InlineKeyboardMarkup(
+def _approval_keyboard() -> InlineKeyboardMarkup:
+    """Fresh TAK/NIE/SZCZEGÓŁY keyboard (a new object per message edit)."""
+    return InlineKeyboardMarkup(
         [
             [
                 InlineKeyboardButton("TAK ✅", callback_data="approve:yes"),
                 InlineKeyboardButton("NIE ❌", callback_data="approve:no"),
+                InlineKeyboardButton("SZCZEGÓŁY 📄", callback_data="approve:details"),
             ]
         ]
     )
+
+
+async def request_approval(
+    message: Message, context: ContextTypes.DEFAULT_TYPE, question: str, details: str = ""
+) -> bool | None:
+    """Send a TAK/NIE keyboard and await the decision; None means it expired."""
+    cfg = _config(context)
+    book = _approvals(context)
+    wait_s = cfg.approval_timeout_s
+    wait_txt = f"{wait_s // 60} min" if wait_s % 60 == 0 else f"{wait_s} s"
     prompt = await message.reply_text(
-        f"⚠️ {description}\n\n(auto-deny after {cfg.approval_timeout_s} s)",
-        reply_markup=keyboard,
+        f"⚠️ {question}\n\n⏳ Czas na odpowiedź: {wait_txt}",
+        reply_markup=_approval_keyboard(),
     )
-    approved = await book.wait(message.chat_id, description)
-    outcome = "✅ Confirmed." if approved else "❌ Cancelled."
-    await _edit_text(prompt, f"{description}\n\n{outcome}")
-    return approved
+    decision = await book.wait(message.chat_id, question, details)
+    outcome = {
+        True: "✅ Potwierdzono.",
+        False: "❌ Odrzucono.",
+        None: "⌛ Potwierdzenie wygasło. Napisz do mnie, żeby powtórzyć.",
+    }[decision]
+    # Empty markup clears the buttons: a resolved approval must not look clickable.
+    await _edit_text(prompt, f"{question}\n\n{outcome}", reply_markup=InlineKeyboardMarkup([]))
+    return decision
 
 
 async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle a TAK/NIE button press: resolve the chat's pending approval."""
+    """Handle a TAK/NIE/SZCZEGÓŁY button press on the chat's pending approval."""
     query = update.callback_query
     if query is None:
         return
@@ -172,7 +191,19 @@ async def on_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         logger.warning("answer_callback_query failed", exc_info=True)
     if chat is None:
         return
-    approved = (query.data or "") == "approve:yes"
+    data = query.data or ""
+    if data == "approve:details":
+        approval = _approvals(context).pending(chat.id)
+        # Old (inaccessible) callback messages cannot be edited; skip silently.
+        if approval is not None and approval.details and isinstance(query.message, Message):
+            await _edit_text(
+                query.message,
+                f"⚠️ {approval.description}\n\n📄 Szczegóły:\n{approval.details}\n\n"
+                "⏳ Czekam na TAK/NIE.",
+                reply_markup=_approval_keyboard(),
+            )
+        return
+    approved = data == "approve:yes"
     # False return means the approval already timed out; the waiter handled the rest.
     _approvals(context).resolve(chat.id, approved)
 
@@ -475,7 +506,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 on_progress=on_progress,
                 # Gated tools (push_repo, github_api changes, ...) send their own
                 # TAK/NIE keyboard through this and wait for the decision.
-                on_approval=lambda description: request_approval(message, context, description),
+                on_approval=lambda question, details: request_approval(
+                    message, context, question, details
+                ),
             )
         except AgentError as exc:
             await _edit_text(placeholder, f"⚠️ {exc}")
