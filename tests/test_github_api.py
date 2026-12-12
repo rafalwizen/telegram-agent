@@ -39,11 +39,11 @@ def _mock_transport(monkeypatch, handler) -> list[httpx.Request]:
     return seen
 
 
-async def _approve(description: str) -> bool:
+async def _approve(question: str, details: str = "") -> bool:
     return True
 
 
-async def _deny(description: str) -> bool:
+async def _deny(question: str, details: str = "") -> bool:
     return False
 
 
@@ -77,10 +77,10 @@ async def test_get_normalizes_lowercase_method(ctx, monkeypatch):
 
 async def test_post_requires_approval_and_sends_body(ctx, monkeypatch):
     seen = _mock_transport(monkeypatch, lambda request: httpx.Response(201, text='{"id": 1}'))
-    descriptions: list[str] = []
+    questions: list[tuple[str, str]] = []
 
-    async def approve(description: str) -> bool:
-        descriptions.append(description)
+    async def approve(question: str, details: str) -> bool:
+        questions.append((question, details))
         return True
 
     result = await dispatch(
@@ -90,11 +90,14 @@ async def test_post_requires_approval_and_sends_body(ctx, monkeypatch):
         on_approval=approve,
     )
     assert result.startswith("HTTP 201")
-    assert len(descriptions) == 1
-    # The approval text shows the tool and its exact arguments.
-    assert "github_api" in descriptions[0]
-    assert "POST" in descriptions[0]
-    assert "/user/repos" in descriptions[0]
+    assert len(questions) == 1
+    question, details = questions[0]
+    # The question is human-readable and names the object from the JSON body.
+    assert question == "GitHub: utworzyć 'demo' /user/repos?"
+    # The raw arguments ride along as the SZCZEGÓŁY payload, token-free.
+    assert details.startswith("github_api(")
+    assert "/user/repos" in details
+    assert TOKEN not in question and TOKEN not in details
     assert seen[0].method == "POST"
     assert seen[0].content == b'{"name": "demo"}'
 

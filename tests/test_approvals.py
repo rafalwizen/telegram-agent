@@ -23,9 +23,9 @@ async def test_resolve_no():
     assert await future is False
 
 
-async def test_timeout_denies_and_clears():
+async def test_timeout_expires_and_clears():
     book = ApprovalBook(timeout_s=0.01)
-    assert await book.wait(1, "deploy") is False
+    assert await book.wait(1, "deploy") is None
     # The timed-out entry must not linger: a later resolve finds nothing.
     assert book.pending(1) is None
     assert book.resolve(1, True) is False
@@ -82,3 +82,23 @@ async def test_wait_returns_decision():
 
     asyncio.get_running_loop().create_task(click_after_delay())
     assert await book.wait(1, "confirm me") is True
+
+
+async def test_request_stores_details():
+    book = ApprovalBook(timeout_s=5)
+    book.request(1, "push to main", "push_repo({...})")
+    approval = book.pending(1)
+    assert approval is not None
+    assert approval.description == "push to main"
+    assert approval.details == "push_repo({...})"
+
+
+async def test_wait_passes_details_through():
+    book = ApprovalBook(timeout_s=5)
+    task = asyncio.get_running_loop().create_task(book.wait(1, "confirm", "raw payload"))
+    await asyncio.sleep(0.01)  # let the request register before resolving
+    approval = book.pending(1)
+    assert approval is not None
+    assert approval.details == "raw payload"
+    book.resolve(1, True)
+    assert await task is True

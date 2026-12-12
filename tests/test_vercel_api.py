@@ -42,11 +42,11 @@ def _mock_transport(monkeypatch, handler) -> list[httpx.Request]:
     return seen
 
 
-async def _approve(description: str) -> bool:
+async def _approve(question: str, details: str = "") -> bool:
     return True
 
 
-async def _deny(description: str) -> bool:
+async def _deny(question: str, details: str = "") -> bool:
     return False
 
 
@@ -74,10 +74,10 @@ async def test_get_without_team_omits_param(make_cfg, monkeypatch):
 
 async def test_post_requires_approval_and_sends_body(ctx, monkeypatch):
     seen = _mock_transport(monkeypatch, lambda request: httpx.Response(201, text='{"id": "p1"}'))
-    descriptions: list[str] = []
+    questions: list[tuple[str, str]] = []
 
-    async def approve(description: str) -> bool:
-        descriptions.append(description)
+    async def approve(question: str, details: str) -> bool:
+        questions.append((question, details))
         return True
 
     result = await dispatch(
@@ -87,9 +87,11 @@ async def test_post_requires_approval_and_sends_body(ctx, monkeypatch):
         on_approval=approve,
     )
     assert result.startswith("HTTP 201")
-    assert len(descriptions) == 1
-    assert "vercel_api" in descriptions[0]
-    assert TOKEN not in descriptions[0]
+    assert len(questions) == 1
+    question, details = questions[0]
+    assert question == "Vercel: utworzyć 'demo' /v10/projects?"
+    assert details.startswith("vercel_api(")
+    assert TOKEN not in question and TOKEN not in details
     assert seen[0].method == "POST"
     assert seen[0].content == b'{"name": "demo"}'
     assert "teamId=team_abc123" in str(seen[0].url)
@@ -102,6 +104,24 @@ async def test_denied_post_never_sends(ctx, monkeypatch):
         on_approval=_deny,
     )
     assert "did not approve" in result
+    assert seen == []
+
+
+async def test_expired_approval_reports_expiry(ctx, monkeypatch):
+    seen = _mock_transport(monkeypatch, lambda request: httpx.Response(200, text="{}"))
+
+    async def expire(question: str, details: str) -> bool | None:
+        return None
+
+    result = await dispatch(
+        "vercel_api",
+        {"method": "DELETE", "path": "/v13/deployments/dpl_1"},
+        ctx,
+        on_approval=expire,
+    )
+    # A timeout is not a denial: the model must offer to repeat the action.
+    assert "expired" in result
+    assert "did not approve" not in result
     assert seen == []
 
 

@@ -251,11 +251,11 @@ def ctx_push(make_cfg) -> ToolContext:
     return ToolContext(chat_id=1, workspace=cfg.workspace_dir, cfg=cfg)
 
 
-async def _yes(description: str) -> bool:
+async def _yes(question: str, details: str = "") -> bool:
     return True
 
 
-async def _no(description: str) -> bool:
+async def _no(question: str, details: str = "") -> bool:
     return False
 
 
@@ -310,20 +310,22 @@ async def test_push_repo_without_approval_channel_is_refused(ctx_push):
 
 
 @needs_git
-async def test_push_repo_approval_text_hides_token(ctx_push):
+async def test_push_repo_approval_shows_question_hides_token(ctx_push):
     _make_repo_with_origin(ctx_push, "r1")
-    descriptions: list[str] = []
+    questions: list[tuple[str, str]] = []
 
-    async def approve(description: str) -> bool:
-        descriptions.append(description)
+    async def approve(question: str, details: str) -> bool:
+        questions.append((question, details))
         return True
 
     await dispatch(
         "push_repo", {"repo": "r1", "branch": "main"}, ctx_push, on_approval=approve
     )
-    assert len(descriptions) == 1
-    assert "push_repo" in descriptions[0]
-    assert PUSH_TOKEN not in descriptions[0]
+    assert len(questions) == 1
+    question, details = questions[0]
+    assert question == "Pushnąć gałąź 'main' z repo 'r1' na GitHub?"
+    assert details.startswith("push_repo(")
+    assert PUSH_TOKEN not in question and PUSH_TOKEN not in details
 
 
 async def test_push_repo_rejects_bad_branch(ctx_push):

@@ -11,7 +11,15 @@ from tgagent import (
     tools,  # noqa: F401 - import populates the registry
     tools_dev,  # noqa: F401 - import populates the registry
 )
-from tgagent.tool_registry import REGISTRY, prompt_section, tool_specs
+from tgagent.tool_registry import (
+    REGISTRY,
+    ToolContext,
+    _approval_details,
+    _approval_question,
+    dispatch,
+    prompt_section,
+    tool_specs,
+)
 
 GOLDEN_SPECS = [
     {
@@ -408,3 +416,62 @@ def test_gated_tools_declare_approval_and_enabled():
     )
     assert REGISTRY["vercel_wait"].approval is None
     assert REGISTRY["vercel_wait"].enabled is not None
+
+
+# --- approval questions: human-readable Polish, raw arguments as details ---
+
+
+def test_approval_question_push_repo():
+    assert _approval_question("push_repo", {"repo": "demo"}, "push") == (
+        "Pushnąć bieżącą gałąź z repo 'demo' na GitHub?"
+    )
+    assert _approval_question("push_repo", {"repo": "demo", "branch": "main"}, "push") == (
+        "Pushnąć gałąź 'main' z repo 'demo' na GitHub?"
+    )
+
+
+def test_approval_question_api_calls():
+    assert _approval_question(
+        "github_api", {"method": "DELETE", "path": "/repos/o/r"}, "github"
+    ) == "GitHub: usunąć /repos/o/r?"
+    assert _approval_question(
+        "vercel_api",
+        {"method": "POST", "path": "/v10/projects", "body": '{"name": "demo"}'},
+        "vercel",
+    ) == "Vercel: utworzyć 'demo' /v10/projects?"
+    # A body without a JSON 'name' falls back to the bare path.
+    assert _approval_question(
+        "github_api", {"method": "POST", "path": "/user/repos", "body": "broken"}, "github"
+    ) == "GitHub: utworzyć /user/repos?"
+
+
+def test_approval_details_truncated():
+    details = _approval_details("write_file", {"content": "x" * 1000})
+    assert details.startswith("write_file(")
+    assert details.endswith("...)")  # payload cut mid-string, then the closing paren
+    assert len(details) < 500
+
+
+async def test_dispatch_timeout_is_not_denial(make_cfg, monkeypatch):
+    """A None decision (expired) must read differently from False (denied)."""
+    import httpx
+
+
+    monkeypatch.setattr(
+        tools_dev,
+        "_api_client",
+        lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, text="{}"))
+        ),
+    )
+    cfg = make_cfg(github_token="ghp_test_token_123456")
+    ctx = ToolContext(chat_id=1, workspace=cfg.workspace_dir, cfg=cfg)
+
+    async def expire(question: str, details: str) -> bool | None:
+        return None
+
+    result = await dispatch(
+        "github_api", {"method": "POST", "path": "/user/repos"}, ctx, on_approval=expire
+    )
+    assert "expired" in result
+    assert "did not approve" not in result

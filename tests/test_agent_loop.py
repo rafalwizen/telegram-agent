@@ -299,8 +299,8 @@ async def test_gated_tool_approved_runs(tmp_path: Path, make_cfg, monkeypatch):
     )
     approvals: list[str] = []
 
-    async def on_approval(description: str) -> bool:
-        approvals.append(description)
+    async def on_approval(question: str, details: str) -> bool:
+        approvals.append(question)
         return True
 
     history = History(tmp_path / "bot.db")
@@ -311,9 +311,10 @@ async def test_gated_tool_approved_runs(tmp_path: Path, make_cfg, monkeypatch):
         history.close()
 
     assert out == "Created the repo."
-    # The user was asked exactly once, with the exact arguments shown.
+    # The user was asked exactly once, with a human-readable question.
     assert len(approvals) == 1
-    assert "github_api" in approvals[0]
+    assert "GitHub" in approvals[0]
+    assert "demo" in approvals[0]
     assert _GH_TOKEN not in approvals[0]
     assert seen[0].method == "POST"
     # The tool result reached the model on the next call.
@@ -336,7 +337,7 @@ async def test_gated_tool_declined_reports_error_to_model(tmp_path: Path, make_c
         ]
     )
 
-    async def deny(description: str) -> bool:
+    async def deny(question: str, details: str) -> bool:
         return False
 
     history = History(tmp_path / "bot.db")
@@ -457,8 +458,8 @@ async def test_e2e_commit_push_deploy_flow(tmp_path: Path, make_cfg, monkeypatch
     )
     decisions: list[str] = []
 
-    async def approve_everything(description: str) -> bool:
-        decisions.append(description)
+    async def approve_everything(question: str, details: str) -> bool:
+        decisions.append(question)
         return True
 
     history = History(tmp_path / "bot.db")
@@ -473,8 +474,8 @@ async def test_e2e_commit_push_deploy_flow(tmp_path: Path, make_cfg, monkeypatch
     assert out == "Deployed at https://demo.vercel.app"
     # Two confirmations: the push and the Vercel project link.
     assert len(decisions) == 2
-    assert "push_repo" in decisions[0]
-    assert "vercel_api" in decisions[1]
+    assert "Pushnąć" in decisions[0]
+    assert "Vercel" in decisions[1]
     # The push really landed in the bare origin.
     refs = subprocess.run(
         [_GIT_BINARY, "-C", str(bare), "log", "--all", "--oneline"],
