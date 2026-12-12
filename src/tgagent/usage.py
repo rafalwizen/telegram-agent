@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -80,15 +81,6 @@ def _num(data: dict[str, Any], keys: tuple[str, ...]) -> float | None:
     return None
 
 
-def _fmt(value: float) -> str:
-    """Format token counts compactly (14_600 -> '14.6K')."""
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:.1f}M"
-    if value >= 1_000:
-        return f"{value / 1_000:.1f}K"
-    return str(int(value))
-
-
 def _format_limits(data: dict[str, Any]) -> list[str]:
     """One section per quota window found in the limits array."""
     lines: list[str] = []
@@ -111,7 +103,7 @@ def _limits_entries(data: dict[str, Any]) -> list[Any]:
 
 
 def _format_limit(entry: dict[str, Any]) -> list[str]:
-    """'⚡ Okno 5h: 23% — 2.8M / 12.0M tokenów' plus its reset line when known."""
+    """'⚡ Okno 5h: 23%' plus its reset line (Polish local time) when known."""
     etype = str(entry.get("type") or "").upper()
     if "WEEK" in etype:
         emoji, title, reset_title = "📅", "Tydzień", "Reset tygodnia"
@@ -119,17 +111,15 @@ def _format_limit(entry: dict[str, Any]) -> list[str]:
         emoji, title, reset_title = "⚡", "Okno 5h", "Reset 5h"
     else:
         emoji, title, reset_title = "⚡", etype or "Limit", "Reset"
-    used = _num(entry, ("currentValue", "usedTokens", "tokensUsed"))
-    total = _num(entry, ("usage", "totalTokens", "limit", "total"))
     pct = _num(entry, ("percentage",))
-    if pct is None and used is not None and total:
-        pct = used / total * 100
+    if pct is None:
+        used = _num(entry, ("currentValue", "usedTokens", "tokensUsed"))
+        total = _num(entry, ("usage", "totalTokens", "limit", "total"))
+        if used is not None and total:
+            pct = used / total * 100
     if pct is None:
         return []
-    line = f"{emoji} {title}: {pct:.0f}%"
-    if used is not None and total is not None and total > 0:
-        line += f" — {_fmt(used)} / {_fmt(total)} tokenów"
-    lines = [line]
+    lines = [f"{emoji} {title}: {pct:.0f}%"]
     reset = _find_reset(entry)
     if reset:
         lines.append(f"⏳ {reset_title}: {reset}")
@@ -154,7 +144,7 @@ def _find_reset(obj: Any, depth: int = 0) -> str:
 
 
 def _pretty_reset(value: Any) -> str:
-    """Normalize a reset value (ISO string or epoch ms) to 'stamp (za Xh Ym)'."""
+    """Normalize a reset value (ISO string or epoch ms) to Polish local time."""
     dt: datetime | None = None
     if isinstance(value, str) and value.strip():
         try:
@@ -167,8 +157,9 @@ def _pretty_reset(value: Any) -> str:
         return ""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
-    stamp = dt.strftime("%Y-%m-%d %H:%M UTC")
-    diff = dt - datetime.now(UTC)
+    dt = dt.astimezone(ZoneInfo("Europe/Warsaw"))
+    stamp = dt.strftime("%Y-%m-%d %H:%M")
+    diff = dt - datetime.now(ZoneInfo("Europe/Warsaw"))
     return f"{stamp} (za {_duration(diff)})" if diff >= timedelta(0) else stamp
 
 

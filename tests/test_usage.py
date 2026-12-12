@@ -62,14 +62,32 @@ def _cfg(make_cfg):
 async def test_report_shows_windows_percentages_and_resets(make_cfg, monkeypatch):
     seen = _mock(monkeypatch, lambda request: httpx.Response(200, json=_quota_payload()))
     report = await usage.fetch_usage(_cfg(make_cfg))
-    assert "⚡ Okno 5h: 23% — 2.8M / 12.0M tokenów" in report
-    assert "📅 Tydzień: 45% — 90.0M / 200.0M tokenów" in report
+    assert "⚡ Okno 5h: 23%" in report
+    assert "📅 Tydzień: 45%" in report
     assert "⏳ Reset 5h:" in report
+    assert "tokenów" not in report  # percentages only, no token counts
     assert "📊" not in report  # no 7/30-day history in the report anymore
+    assert "UTC" not in report  # resets shown in Polish local time
     assert KEY not in report
     # A single endpoint call: the quota limit only.
     assert len(seen) == 1
     assert seen[0].url.host == "api.z.ai"
+
+
+async def test_reset_converted_to_polish_time(make_cfg, monkeypatch):
+    # 2026-12-05 13:00 UTC = 14:00 in Warsaw (CET, winter time).
+    quota = {
+        "limits": [
+            {
+                "type": "TOKENS_LIMIT",
+                "percentage": 10,
+                "resetTime": "2026-12-05T13:00:00Z",
+            }
+        ]
+    }
+    _mock(monkeypatch, lambda request: httpx.Response(200, json=quota))
+    report = await usage.fetch_usage(_cfg(make_cfg))
+    assert "2026-12-05 14:00" in report
 
 
 async def test_raw_api_key_preferred_over_bearer(make_cfg, monkeypatch):
@@ -106,7 +124,7 @@ async def test_percentage_computed_when_absent(make_cfg, monkeypatch):
 
     _mock(monkeypatch, lambda request: httpx.Response(200, json=quota))
     report = await usage.fetch_usage(_cfg(make_cfg))
-    assert "⚡ Okno 5h: 1% — 1.0M / 100.0M tokenów" in report
+    assert "⚡ Okno 5h: 1%" in report
 
 
 async def test_unrecognized_payload_shown_raw(make_cfg, monkeypatch):
@@ -120,18 +138,6 @@ async def test_http_error_is_friendly(make_cfg, monkeypatch):
     _mock(monkeypatch, lambda request: httpx.Response(500, text="boom"))
     report = await usage.fetch_usage(_cfg(make_cfg))
     assert report.startswith("⚠️ Z.ai monitor niedostępny:")
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (146_000, "146.0K"),
-        (2_800_000, "2.8M"),
-        (999, "999"),
-    ],
-)
-def test_fmt_compact_numbers(value: float, expected: str):
-    assert usage._fmt(value) == expected
 
 
 @pytest.mark.parametrize(
