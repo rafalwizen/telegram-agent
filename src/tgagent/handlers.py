@@ -140,6 +140,20 @@ async def _reply_safe(message: Message, text: str) -> None:
             await asyncio.sleep(2.0)
 
 
+async def _delete_safe(message: Message) -> None:
+    """Delete a message, tolerating rate limits and 'message not found'."""
+    try:
+        await message.delete()
+    except telegram.error.RetryAfter as exc:
+        await asyncio.sleep(exc.retry_after + 0.5)
+        try:
+            await message.delete()
+        except telegram.error.TelegramError as retry_exc:
+            logger.warning("delete retry failed: %s", retry_exc)
+    except telegram.error.TelegramError as exc:
+        logger.warning("delete failed: %s", exc)
+
+
 def _approval_keyboard() -> InlineKeyboardMarkup:
     """Fresh TAK/NIE/SZCZEGÓŁY keyboard (a new object per message edit)."""
     return InlineKeyboardMarkup(
@@ -166,13 +180,9 @@ async def request_approval(
         reply_markup=_approval_keyboard(),
     )
     decision = await book.wait(message.chat_id, question, details)
-    outcome = {
-        True: "✅ Potwierdzono.",
-        False: "❌ Odrzucono.",
-        None: "⌛ Potwierdzenie wygasło. Napisz do mnie, żeby powtórzyć.",
-    }[decision]
-    # Empty markup clears the buttons: a resolved approval must not look clickable.
-    await _edit_text(prompt, f"{question}\n\n{outcome}", reply_markup=InlineKeyboardMarkup([]))
+    # Resolved prompts are deleted instead of left in the chat: the final
+    # answer must not stack above a pile of technical confirmation messages.
+    await _delete_safe(prompt)
     return decision
 
 
