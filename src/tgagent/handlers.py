@@ -22,6 +22,7 @@ from .conversation_io import ConversationIOError, messages_to_json, parse_conver
 from .history import History
 from .jobs import JobRegistry
 from .splitter import split_for_telegram
+from .usage import fetch_usage
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +223,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Send me text, a photo, or a file (as a document). Commands:\n"
         "/new — start a fresh conversation (clear context)\n"
         "/status — current model and context stats\n"
+        "/usage — GLM Coding Plan 5h window usage\n"
         "/files — list files in my workspace\n"
         "/clear_files — delete all workspace files (TAK/NIE buttons)\n"
         "/import — load a conversation from a file (Claude Code .jsonl or JSON)\n"
@@ -261,6 +263,19 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Context ≈ {stats['est_tokens']} / {cfg.context_token_budget} tokens\n"
         f"Workspace: {cfg.workspace_dir}",
     )
+
+
+async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /usage: show the GLM Coding Plan 5-hour window usage."""
+    cfg = _config(context)
+    if not is_allowed(update, cfg.allowed_ids):
+        return
+    message = update.effective_message
+    if message is None:
+        return
+    # Monitor endpoints only: this call does not consume the 5-hour window.
+    report = await fetch_usage(cfg)
+    await _reply_safe(message, report)
 
 
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

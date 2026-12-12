@@ -33,6 +33,7 @@ BOT_COMMANDS = [
     BotCommand("start", "what I can do"),
     BotCommand("new", "start a fresh conversation (clear context)"),
     BotCommand("status", "model and context stats"),
+    BotCommand("usage", "GLM Coding Plan 5h window usage"),
     BotCommand("files", "list files in my workspace"),
     BotCommand("clear_files", "delete all workspace files (TAK/NIE buttons)"),
     BotCommand("import", "load a conversation from a Claude Code .jsonl or JSON file"),
@@ -100,6 +101,7 @@ def build_application(cfg: Config, agent: Agent, history: History, glm: GLMClien
     application.add_handler(CommandHandler(["start", "help"], handlers.cmd_start))
     application.add_handler(CommandHandler("new", handlers.cmd_new))
     application.add_handler(CommandHandler("status", handlers.cmd_status))
+    application.add_handler(CommandHandler("usage", handlers.cmd_usage))
     application.add_handler(CommandHandler("files", handlers.cmd_files))
     application.add_handler(CommandHandler("clear_files", handlers.cmd_clear_files))
     application.add_handler(CommandHandler("import", handlers.cmd_import))
